@@ -1,0 +1,16 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "dev.volytone.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "client": [
+    "VolytraFlyMixin",
+    "GuiMapMixin",
+    "ChunkNoiseSamplerAccessor",
+    "CaveCarverConfigAccessor",
+    "ChunkGeneratorAccessor"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}
