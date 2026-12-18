@@ -1,0 +1,67 @@
+plugins {
+	id 'net.fabricmc.fabric-loom-remap' version "${loom_version}"
+}
+
+version = "${project.mod_version}+mc${project.minecraft_version}"
+group = project.maven_group
+base { archivesName = project.archives_base_name }
+
+repositories {
+	maven {
+		url = "https://babbaj.github.io/maven/"
+	}
+	// only for Xaero's World Map
+	exclusiveContent {
+		forRepository {
+			maven {
+				name = "Modrinth"
+				url = "https://api.modrinth.com/maven"
+			}
+		}
+		filter { includeGroup "maven.modrinth" }
+	}
+}
+
+dependencies {
+	// Native A* (Nether Pathfinder) is SET ASIDE: not bundled. The backend binds it by reflection, so nothing else needs it to
+	// compile. To bring it back, uncomment this and set NativePathfinderBackend.ENABLED = true.
+	// include(implementation(
+	// 	"dev.babbaj:nether-pathfinder:1.6"
+	// ))
+	minecraft "com.mojang:minecraft:${project.minecraft_version}"
+	mappings "net.fabricmc:yarn:${project.yarn_mappings}:v2"
+	modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+	// Compile only, not bundled: Meteor Client, its event bus (orbit) and VolytraFly. The jars go in libs/.
+	modCompileOnly files("libs/meteor-client-1.21.11-86.jar")
+	compileOnly files("libs/orbit-0.2.4.jar")
+	modCompileOnly files("libs/VolytraFly-0.1.1-1.21.11.jar")
+	// Xaero's World Map: only for the right-click menu mixin (GuiMap). Not bundled; the mod is optional at runtime.
+	// Downloaded from Modrinth (all rights reserved: its jar can't be in this repository).
+	modCompileOnly "maven.modrinth:xaeros-world-map:fabric-1.21.11-1.47.2"
+}
+
+loom {
+	// the surface rules' context, read by FastNetherSurface
+	accessWidenerPath = file("src/main/resources/volytone.accesswidener")
+}
+
+processResources {
+	def version = project.mod_version
+	inputs.property "version", version
+	filesMatching("fabric.mod.json") {
+		expand "version": version
+	}
+}
+
+tasks.withType(JavaCompile).configureEach {
+	it.options.release = 21
+}
+
+java {
+	sourceCompatibility = JavaVersion.VERSION_21
+	targetCompatibility = JavaVersion.VERSION_21
+}
+
+jar {
+	from("LICENSE") { rename { "LICENSE_volytone" } }
+}

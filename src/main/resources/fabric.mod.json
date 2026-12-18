@@ -1,0 +1,31 @@
+{
+  "schemaVersion": 1,
+  "id": "volytone",
+  "version": "${version}",
+  "name": "Volytone",
+  "authors": ["Lucky1821"],
+  "license": "GPL-3.0",
+  "environment": "client",
+  "entrypoints": {
+    "meteor": ["dev.volytone.VolytoneAddon"]
+  },
+  "mixins": ["volytone.mixins.json"],
+  "accessWidener": "volytone.accesswidener",
+  "custom": {
+    "modmenu": {
+      "parent": {
+        "id": "meteor-client"
+      }
+    }
+  },
+  "depends": {
+    "fabricloader": ">=0.15.0",
+    "minecraft": "1.21.11",
+    "java": ">=21",
+    "meteor-client": "*",
+    "volytrafly": "*"
+  },
+  "suggests": {
+    "xaerominimap": "*"
+  }
+}
