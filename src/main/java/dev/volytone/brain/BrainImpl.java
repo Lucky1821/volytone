@@ -1,6 +1,7 @@
 package dev.volytone.brain;
 
 import com.volytrafly.modules.movement.volytrafly.VolytraFly;
+import dev.volytone.VolytraFlyModes;
 import dev.volytone.api.Brain;
 import dev.volytone.brain.pathing.FlightPathfinder;
 import dev.volytone.brain.pathing.NativePathfinderBackend;
@@ -513,6 +514,13 @@ public class BrainImpl implements Brain {
             m.toggle();
             return;
         }
+        String vfMode = VolytraFlyModes.conflict(vf);
+        if (vfMode != null) {
+            m.error("VolytraFly's %s is on. Turn it off first: it can't be used together with Volytone.", vfMode);
+            m.toggle();
+            return;
+        }
+        if (!VolytraFlyModes.keyCheckFound()) m.warning("Volytone doesn't know this version of VolytraFly: the flight may not work properly.");
         resetAgeStamps();
         if (!hasElytra()) {
             FindItemResult packed = InvUtils.find(st -> LivingEntity.canGlideWith(st, EquipmentSlot.CHEST), 0, 35);
@@ -825,6 +833,12 @@ public class BrainImpl implements Brain {
         if (!vf.isActive()) {
             m.info("VolytraFly was turned off - stopping.");
             m.weEnabledVf = false;
+            m.toggle();
+            return;
+        }
+        String vfMode = VolytraFlyModes.conflict(vf);
+        if (vfMode != null) {
+            m.warning("VolytraFly's %s was turned on - stopping.", vfMode);
             m.toggle();
             return;
         }
@@ -2812,6 +2826,7 @@ public class BrainImpl implements Brain {
             return;
         }
         if (event.type != MovementType.SELF || mc.player == null || !mc.player.isGliding() || vf == null || !vf.isActive()) return;
+        if (VolytraFlyModes.conflict(vf) != null) return; // (just turned on: the next tick stops the flight)
         // The elytra is open on our side but the server hasn't confirmed it (just opened, or the server closed it with a
         // pull-back): NEVER let VolytraFly's own move through here - that's its full speed from a standstill, the server
         // rejects it, stays where it was (on the ground) and refuses the elytra. Just sink until it's really open.
