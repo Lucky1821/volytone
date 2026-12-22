@@ -4,6 +4,7 @@ import com.mojang.brigadier.arguments.DoubleArgumentType;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
 import com.mojang.brigadier.builder.LiteralArgumentBuilder;
+import dev.volytone.Pause;
 import dev.volytone.brain.terrain.TerrainProvider;
 import dev.volytone.follow.XaeroBridge;
 import dev.volytone.modules.Volytone;
@@ -15,7 +16,7 @@ import net.minecraft.world.World;
 import java.util.ArrayList;
 import java.util.List;
 
-/** .vgoto x z | .vgoto x y z | .vgoto wp <name> | .vgoto speed [blocks/second] | .vgoto stop | .vgoto (status) */
+/** .vgoto x z | .vgoto x y z | .vgoto wp <name> | .vgoto speed [blocks/second] | .vgoto pause | .vgoto resume | .vgoto stop | .vgoto (status) */
 public class VGotoCommand extends Command {
     public VGotoCommand() {
         super("vgoto", "Fly somewhere with VolytraFly, Baritone-style: .vgoto x z (land), .vgoto x y z (hover), .vgoto stop.", "vg");
@@ -25,18 +26,40 @@ public class VGotoCommand extends Command {
     public void build(LiteralArgumentBuilder<CommandSource> builder) {
         builder.executes(ctx -> {
             Volytone g = Volytone.get();
+            Pause.State p = Pause.paused();
             if (g.isActive()) info("%s", g.censor(String.format("Flying to %d %d: %s.", g.targetX.get(), g.targetZ.get(), g.statusLine())));
-            else info("Not flying anywhere. Usage: .vgoto x z | .vgoto x y z | .vgoto ow x z | .vgoto speed <blocks/second> | .vgoto stop");
+            else if (p != null) info("%s", g.censor(String.format("Paused: flying to %d %d, paused at %d %d %d. .vgoto resume to carry on, .vgoto stop to forget it.",
+                p.x(), p.z(), (int) Math.floor(p.at().x), (int) Math.floor(p.at().y), (int) Math.floor(p.at().z))));
+            else info("Not flying anywhere. Usage: .vgoto x z | .vgoto x y z | .vgoto ow x z | .vgoto speed <blocks/second> | .vgoto pause | .vgoto resume | .vgoto stop");
             return SINGLE_SUCCESS;
         });
 
         builder.then(literal("stop").executes(ctx -> {
             Volytone g = Volytone.get();
+            boolean wasPaused = Pause.paused() != null;
+            Pause.clear();
             if (g.isActive()) {
                 g.toggle();
                 info("Stopped.");
             }
+            else if (wasPaused) info("The paused flight is forgotten.");
             else info("Not flying anywhere.");
+            return SINGLE_SUCCESS;
+        }));
+
+        // .vgoto pause: stop flying but keep the goal (and its waypoint) - nothing searched or drawn until .vgoto resume
+        builder.then(literal("pause").executes(ctx -> {
+            Volytone g = Volytone.get();
+            if (Pause.pause(g, false)) info("Paused - .vgoto resume to carry on.");
+            else if (Pause.paused() != null) info("Already paused - .vgoto resume to carry on.");
+            else info("Not flying anywhere.");
+            return SINGLE_SUCCESS;
+        }));
+
+        builder.then(literal("resume").executes(ctx -> {
+            Volytone g = Volytone.get();
+            if (g.isActive()) info("Already flying.");
+            else Pause.resume(g);
             return SINGLE_SUCCESS;
         }));
 

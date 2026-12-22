@@ -30,6 +30,7 @@ public class VolytoneAddon extends MeteorAddon {
         // settings saved by a Meteor system of its own (meteor-client/volytone.nbt).
         new Volytone();
         Systems.add(new VolytoneSettings());
+        Pause.init();
         Commands.add(new VGotoCommand());
         VolytoneTab.register();
     }

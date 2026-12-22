@@ -68,7 +68,8 @@ public class VolytoneTab extends Tab {
         }
 
         private void head(WTextBox filter) {
-            add(theme.label(module.isActive() ? "Flying (.vgoto stop to stop)." : "Not flying.")).expandX();
+            add(theme.label(module.isActive() ? "Flying (.vgoto pause to pause, .vgoto stop to stop)."
+                : dev.volytone.Pause.paused() != null ? "Paused (.vgoto resume to carry on, .vgoto stop to forget it)." : "Not flying.")).expandX();
             add(theme.label("Start it with .vgoto x z (land) or .vgoto x y z (hover), or right-click on the World Map.")).expandX();
             add(filter).minWidth(400).expandX();
         }

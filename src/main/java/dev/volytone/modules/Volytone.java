@@ -9,6 +9,7 @@ import java.util.List;
 import java.util.Set;
 import meteordevelopment.meteorclient.events.entity.player.PlayerMoveEvent;
 import meteordevelopment.meteorclient.events.game.GameLeftEvent;
+import meteordevelopment.meteorclient.events.game.ReceiveMessageEvent;
 import meteordevelopment.meteorclient.events.packets.PacketEvent;
 import meteordevelopment.meteorclient.events.render.Render3DEvent;
 import meteordevelopment.meteorclient.events.world.TickEvent;
@@ -294,6 +295,32 @@ public class Volytone {
         .build()
     );
 
+    // --- pause ---
+    public final SettingGroup sgPause = settings.createGroup("Pause");
+
+    public final Setting<Boolean> pauseOnLogout = sgPause.add(new BoolSetting.Builder()
+        .name("pause-on-logout")
+        .description("Pause the goto instead of stopping it when you log out or the server restarts (also when the server says it restarts in 15 s): the goal stays, .vgoto resume carries on.")
+        .defaultValue(true)
+        .build()
+    );
+
+    public final Setting<Boolean> resumeOnLogin = sgPause.add(new BoolSetting.Builder()
+        .name("resume-on-login")
+        .description("Carry on by itself once you are back in the world where a log out or a restart paused it. Not after a .vgoto pause, nor after a log out to stay alive.")
+        .defaultValue(false)
+        .build()
+    );
+
+    public final Setting<Integer> returnDistance = sgPause.add(new IntSetting.Builder()
+        .name("return-distance")
+        .description("Resuming within this many blocks of where it was paused: fly back there first and carry on from there. Further away: a new path straight to the goal.")
+        .defaultValue(500)
+        .range(0, 100_000)
+        .sliderRange(0, 2000)
+        .build()
+    );
+
     // --- elytra ---
     public final SettingGroup sgElytra = settings.createGroup("Elytra");
 
@@ -549,6 +576,12 @@ public class Volytone {
     /** We turned VolytraFly on (turn it off again after landing). */
     public boolean weEnabledVf;
 
+    /** The brain logs out to stay alive (health, elytra gone): a pause then, but never resumed on its own. */
+    public boolean safetyLogout;
+
+    /** Stopping for a pause: the goal waypoint stays. */
+    private boolean keepWaypoint;
+
     private Brain brain;
     private int brainErrors;
     private long brainErrorMsgAt;
@@ -633,6 +666,7 @@ public class Volytone {
     }
 
     private boolean safe(String what, Runnable r) {
+        long t0 = System.nanoTime();
         try {
             r.run();
             return true;
@@ -651,6 +685,9 @@ public class Volytone {
             }
             return false;
         }
+        finally {
+            dev.volytone.brain.FpsLog.spent(what, System.nanoTime() - t0);
+        }
     }
 
     /** VolytraFlyMixin: should VolytraFly treat this key as held by the player? */
@@ -665,12 +702,30 @@ public class Volytone {
         }
     }
 
-    /** Start (or redirect) a goto. y == null: land at x z. */
+    /** Start (or redirect) a goto. y == null: land at x z. A paused goto is forgotten. */
     public void go(int x, Integer y, int z) {
+        dev.volytone.Pause.clear();
+        goTo(x, y, z, x, y, z);
+    }
+
+    /** Fly to x y z, with the goal waypoint at wx wy wz (on the way back to a pause spot: the real goal). */
+    public void goTo(int x, Integer y, int z, int wx, Integer wy, int wz) {
         safe("go", () -> brain().go(x, y, z));
         // (not when the goto was refused, e.g. outside the world border: it is still flying to the old goal then)
         boolean taken = isActive() && targetX.get() == x && targetZ.get() == z;
-        if (goalWaypoint.get() && taken) dev.volytone.follow.GoalWaypoint.show(x, y, z);
+        if (goalWaypoint.get() && taken) dev.volytone.follow.GoalWaypoint.show(wx, wy, wz);
+    }
+
+    /** Stop the goto but keep the goal waypoint (for a pause). */
+    public void stopKeepingWaypoint() {
+        if (!active) return;
+        keepWaypoint = true;
+        try {
+            toggle();
+        }
+        finally {
+            keepWaypoint = false;
+        }
     }
 
     public String statusLine() {
@@ -699,7 +754,8 @@ public class Volytone {
 
     private void onDeactivate() {
         safe("deactivate", () -> brain().deactivate());
-        dev.volytone.follow.GoalWaypoint.clear();
+        dev.volytone.Pause.stopped();
+        if (!keepWaypoint) dev.volytone.follow.GoalWaypoint.clear();
         KeyBinding fwd = mc.options.forwardKey; // never leave forward stuck down
         fwd.setPressed(Input.isPressed(fwd));
     }
@@ -716,6 +772,8 @@ public class Volytone {
 
     @EventHandler
     private void onTick(TickEvent.Pre event) {
+        safe("tick", () -> dev.volytone.Pause.tickFlying(this));
+        if (!isActive()) return;
         if (safe("tick", () -> brain().tick(event)) && brainErrors > 0 && mc.player != null && mc.player.age % 20 == 0) brainErrors--;
     }
 
@@ -736,6 +794,25 @@ public class Volytone {
 
     @EventHandler
     private void onGameLeft(GameLeftEvent event) {
-        if (isActive()) toggle();
+        boolean safety = safetyLogout;
+        safetyLogout = false;
+        if (!isActive()) return;
+        if (pauseOnLogout.get() && dev.volytone.Pause.pause(this, !safety)) {
+            LOG.info("[VG] left the server - goto paused");
+            return;
+        }
+        toggle();
+    }
+
+    /** 6b6t's restart warnings (from the server, not a player): "Server restarts in 15s", "Server shutting down". */
+    private static final java.util.regex.Pattern RESTART = java.util.regex.Pattern.compile("^(?:<\\d{1,2}:\\d{2}(?::\\d{2})?> )?(?:Server restarts in (\\d+)s|Server shutting down)$");
+
+    @EventHandler
+    private void onChat(ReceiveMessageEvent event) {
+        if (!isActive() || !pauseOnLogout.get() || event.getMessage() == null) return;
+        java.util.regex.Matcher r = RESTART.matcher(event.getMessage().getString().trim());
+        if (!r.matches()) return;
+        if (r.group(1) != null && Integer.parseInt(r.group(1)) > 15) return;
+        if (dev.volytone.Pause.pause(this, true)) info(resumeOnLogin.get() ? "The server is restarting - paused, it carries on by itself afterwards." : "The server is restarting - paused: .vgoto resume to carry on afterwards.");
     }
 }

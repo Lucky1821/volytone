@@ -1,6 +1,8 @@
 package dev.volytone.brain.route;
 
 import java.util.Arrays;
+import java.util.BitSet;
+import java.util.concurrent.CancellationException;
 
 /**
  * A rough map of the Nether far around the way to the goal, and how far the goal is from every place of it.
@@ -14,6 +16,8 @@ import java.util.Arrays;
  * <p>
  * Not all four points are asked everywhere ({@link #ADAPT}): one per cell first, then the other three only where a cell
  * or one of its neighbours says otherwise. 2.56 points a cell instead of 4, and 0.05% of the cells come out otherwise.
+ * <p>
+ * A new map takes over from the last one what they share ({@link #build(Density, FarMap)}): the terrain there is the same.
  * <p>
  * Built once for a goal, on any thread; read by any thread once {@link #ready}.
  */
@@ -58,6 +62,11 @@ public final class FarMap {
     private volatile boolean ready;
     public long sampleNanos, solveNanos;
     public int samples, cells;
+    /** Cells taken over from the map before. */
+    public int kept;
+    /** {@link #ADAPT}: the cells whose first point is rock, for the next map; and how the cells were asked. */
+    private final BitSet firstRock = new BitSet();
+    private final String how = SAMPLES + " " + ADAPT + " " + ADAPT_MARGIN;
     /** {@link #ADAPT_CHECK}: per way, the cells one point would decide, those where its count is not the four's, by how much, and those open taken for rock. */
     public final long[] checkSkip = new long[CHECKS], checkWrong = new long[CHECKS], checkOff = new long[CHECKS], checkLost = new long[CHECKS];
     public long openCells;
@@ -100,14 +109,29 @@ public final class FarMap {
         return !(a < -BEHIND || a > along + 64 || s > half + 8);
     }
 
-    /** Ask the density for every cell of the corridor, then work out the costs. Takes seconds: not on the game's thread. */
     public FarMap build(Density d) {
+        return build(d, null);
+    }
+
+    /**
+     * Ask the density for every cell of the corridor, then work out the costs. Takes seconds: not on the game's thread.
+     *
+     * @param old a map of the same density, or null: what both cover is copied from it, and comes out as if it had been asked again
+     * @throws CancellationException when the thread is interrupted: nobody needs the map any more
+     */
+    public FarMap build(Density d, FarMap old) {
         long t0 = System.nanoTime();
-        if (SAMPLES >= 4 && (ADAPT > 0 || ADAPT_CHECK)) sampleAdaptive(d);
+        if (old != null && (!old.ready || ADAPT_CHECK || !old.how.equals(how))) old = null;
+        if (SAMPLES >= 4 && (ADAPT > 0 || ADAPT_CHECK)) sampleAdaptive(d, old);
         else {
             for (int i = 0; i < nx; i++) {
+                stopIfInterrupted();
                 for (int j = 0; j < nz; j++) {
                     if (!inCorridor(i, j)) continue;
+                    if (old != null && old.has(i + (ox - old.ox) / C, j + (oz - old.oz) / C)) {
+                        keep(old, i, j);
+                        continue;
+                    }
                     for (int y = Y_MIN; y <= Y_MAX; y++) {
                         int n = 0;
                         cells++;
@@ -137,18 +161,29 @@ public final class FarMap {
     }
 
     /** {@link #ADAPT}: one point in every cell first (the first of its four), then the other three where they are needed. */
-    private void sampleAdaptive(Density d) {
-        float[] first = new float[open.length];
+    private void sampleAdaptive(Density d, FarMap old) {
         for (int i = 0; i < nx; i++) {
+            for (int j = 0; j < nz; j++) if (inCorridor(i, j)) Arrays.fill(open, idx(i, j, Y_MIN), idx(i, j, Y_MAX) + 1, (byte) 0);
+        }
+        float[] first = new float[open.length];
+        boolean[] kept = new boolean[nx * nz];
+        for (int i = 0; i < nx; i++) {
+            stopIfInterrupted();
             for (int j = 0; j < nz; j++) {
-                if (!inCorridor(i, j)) continue;
+                if (!has(i, j)) continue;
+                if (old != null && sameAround(old, i, j)) {
+                    kept[i * nz + j] = true;
+                    keep(old, i, j);
+                    for (int y = Y_MIN; y <= Y_MAX; y++) first[idx(i, j, y)] = firstRock.get(idx(i, j, y)) ? 1 : -1; // (the cells around only ask for the sign)
+                    continue;
+                }
                 for (int y = Y_MIN; y <= Y_MAX; y++) {
                     int k = idx(i, j, y);
                     double v = d.at(ox + i * C + 2, y * C + 4, oz + j * C + 2);
                     float f = (float) v;
                     if (v > 0 && f <= 0) f = Float.MIN_VALUE; // (keep the sign)
                     first[k] = f;
-                    open[k] = 0;
+                    if (f > 0) firstRock.set(k);
                     samples++;
                     cells++;
                 }
@@ -156,8 +191,9 @@ public final class FarMap {
         }
         boolean[] agree = new boolean[CHECK_HOOD.length];
         for (int i = 0; i < nx; i++) {
+            stopIfInterrupted();
             for (int j = 0; j < nz; j++) {
-                if (open[idx(i, j, Y_MIN)] < 0) continue;
+                if (!has(i, j) || kept[i * nz + j]) continue;
                 for (int y = Y_MIN; y <= Y_MAX; y++) {
                     int k = idx(i, j, y);
                     float f = first[k];
@@ -178,6 +214,40 @@ public final class FarMap {
                 }
             }
         }
+    }
+
+    /** Is this column of cells in the map? */
+    private boolean has(int i, int j) {
+        return i >= 0 && j >= 0 && i < nx && j < nz && open[idx(i, j, Y_MIN)] >= 0;
+    }
+
+    /**
+     * Does the old map have this column, and the same ones around it? What a cell comes out as depends on the cells around it:
+     * at the edge of either map it is asked again.
+     */
+    private boolean sameAround(FarMap old, int i, int j) {
+        int oi = i + (ox - old.ox) / C, oj = j + (oz - old.oz) / C;
+        if (!old.has(oi, oj)) return false;
+        for (int di = -1; di <= 1; di++) {
+            for (int dj = -1; dj <= 1; dj++) if (has(i + di, j + dj) != old.has(oi + di, oj + dj)) return false;
+        }
+        return true;
+    }
+
+    /** Take a column of cells over from the old map. */
+    private void keep(FarMap old, int i, int j) {
+        int oi = i + (ox - old.ox) / C, oj = j + (oz - old.oz) / C;
+        for (int y = Y_MIN; y <= Y_MAX; y++) {
+            int k = idx(i, j, y), ok = old.idx(oi, oj, y);
+            open[k] = old.open[ok];
+            if (old.firstRock.get(ok)) firstRock.set(k);
+            cells++;
+            kept++;
+        }
+    }
+
+    private static void stopIfInterrupted() {
+        if (Thread.currentThread().isInterrupted()) throw new CancellationException("interrupted");
     }
 
     /** Do the cells around (6, 10 or 26 of them, those in the map) say the same as this one? */
@@ -264,7 +334,9 @@ public final class FarMap {
                 }
             }
         }
+        int n = 0;
         for (int k; (k = b.pop()) >= 0; ) {
+            if ((++n & 4095) == 0) stopIfInterrupted();
             float d = dist[k];
             if (b.lastCost > d) continue; // (stale)
             int y = k % NY, ij = k / NY, i = ij / nz, j = ij % nz;

@@ -1,5 +1,6 @@
 package dev.volytone.brain.terrain;
 
+import dev.volytone.brain.FpsLog;
 import dev.volytone.modules.Volytone;
 import meteordevelopment.meteorclient.systems.modules.Modules;
 import net.minecraft.client.MinecraftClient;
@@ -17,6 +18,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -148,7 +150,7 @@ public final class TerrainProvider {
             Thread t = new Thread(r, threads == 1 ? name : name + " " + n.incrementAndGet());
             t.setDaemon(true);
             t.setPriority(Thread.MIN_PRIORITY);
-            return t;
+            return FpsLog.watch(t);
         }, new ThreadPoolExecutor.AbortPolicy());
     }
 
@@ -395,9 +397,15 @@ public final class TerrainProvider {
         headingTick = tick;
     }
 
+    /** The flight is over: nothing more to predict. */
     public void clearHeading() {
         headingTick = -1000;
+        if (preparing != null) preparing.cancel(true); // (it stops after the chunk it is at)
+        preparing = null;
     }
+
+    /** What the second thread was last given. */
+    private Future<?> preparing;
 
     // ---------------------------------------------------------------- tick (game thread)
 
@@ -568,7 +576,7 @@ public final class TerrainProvider {
         }
         long[] keys = java.util.Arrays.copyOf(next, n);
         try {
-            helper.execute(() -> {
+            preparing = helper.submit(() -> {
                 try {
                     generator.prepare(keys);
                 }

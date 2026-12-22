@@ -551,7 +551,8 @@ public class BrainImpl implements Brain {
         phase = mc.player.isGliding() ? Phase.Flying : Phase.TakeOff;
         takeoffWait = 0;
         TerrainProvider tpStart = TerrainProvider.current();
-        warmupTicks = !mc.player.isGliding() && tpStart != null && tpStart.disabledReason() == null && mc.world.getRegistryKey() == World.NETHER
+        // (on the ground only: back in the world in mid-air after a log in, waiting would be a fall)
+        warmupTicks = !mc.player.isGliding() && mc.player.isOnGround() && tpStart != null && tpStart.disabledReason() == null && mc.world.getRegistryKey() == World.NETHER
             ? m.predictionWarmup.get() * 20 : 0;
         if (warmupTicks > 0) m.chatter("Predicting the terrain ahead for %d s before taking off.", m.predictionWarmup.get());
         groundTicks = 0;
@@ -579,10 +580,6 @@ public class BrainImpl implements Brain {
         Vec3d p = mc.player.getEntityPos();
         double dist = Math.hypot(targetX.get() + 0.5 - p.x, targetZ.get() + 0.5 - p.z);
         m.info("Flying to %s (%.0f blocks).", targetString(), dist);
-        if (mc.world.getRegistryKey() == World.NETHER && dist > 20000) {
-            m.warning("You're in the Nether. If those are Overworld coords, use .vgoto ow %d %d instead (flies to %d %d here).",
-                targetX.get(), targetZ.get(), Math.floorDiv(targetX.get(), 8), Math.floorDiv(targetZ.get(), 8));
-        }
         progress.clear();
     }
 
@@ -642,6 +639,8 @@ public class BrainImpl implements Brain {
         closePlanner();
         pathUsesPrediction = false;
         search = null;
+        if (job != null) job.cancel = true; // (nothing looks at it any more)
+        job = null;
         path = new ArrayList<>();
         if (m.weEnabledVf && vf != null && vf.isActive() && mc.player != null && mc.player.isOnGround()) vf.toggle();
         m.weEnabledVf = false;
@@ -3173,7 +3172,7 @@ public class BrainImpl implements Brain {
             Thread t = new Thread(r, "VG path search");
             t.setDaemon(true);
             t.setPriority(Thread.MIN_PRIORITY); // like the terrain prediction and the long route, which it must not starve on a 4-core PC
-            return t;
+            return FpsLog.watch(t);
         });
     private SearchJob job;
 
@@ -3456,6 +3455,7 @@ public class BrainImpl implements Brain {
         AutoReconnect ar = Modules.get().get(AutoReconnect.class);
         if (ar != null && ar.isActive()) ar.toggle();
         LOG.info("[VG] logging out: {}", why);
+        if (m.isActive()) m.safetyLogout = true; // (paused, but not resumed by itself)
         mc.player.networkHandler.onDisconnect(new DisconnectS2CPacket(Text.literal("[Volytone] " + m.censor(why))));
     }
 

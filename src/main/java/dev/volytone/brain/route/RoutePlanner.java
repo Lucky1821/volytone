@@ -1,5 +1,6 @@
 package dev.volytone.brain.route;
 
+import dev.volytone.brain.FpsLog;
 import dev.volytone.brain.pathing.FlightPathfinder;
 import dev.volytone.brain.terrain.PredictedChunk;
 import dev.volytone.brain.terrain.TerrainProvider;
@@ -19,6 +20,7 @@ import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -88,7 +90,7 @@ public final class RoutePlanner {
         Thread t = new Thread(r, "VG route planner");
         t.setDaemon(true);
         t.setPriority(Thread.MIN_PRIORITY);
-        return t;
+        return FpsLog.watch(t);
     });
 
     // ---------------------------------------------------------------- game thread
@@ -274,11 +276,13 @@ public final class RoutePlanner {
         Thread t = new Thread(r, "VG far map");
         t.setDaemon(true);
         t.setPriority(Thread.MIN_PRIORITY);
-        return t;
+        return FpsLog.watch(t);
     });
     /** The newest rough map, the goal and the place it was made for, and whether one is being made. */
     private volatile FarMap farMap;
     private volatile Goal farGoal;
+    /** The terrain the newest one was made from. */
+    private volatile TerrainProvider farTerrain;
     private double farFromX, farFromZ;
     private volatile boolean farBusy;
     private volatile String farState = "";
@@ -297,17 +301,22 @@ public final class RoutePlanner {
         if (d == null) return;
         farBusy = true;
         double fx = pos.x, fz = pos.z;
+        FarMap old = terrain == farTerrain ? m : null;
         try {
             farWorker.execute(() -> {
                 try {
-                    FarMap made = new FarMap(fx, fz, goal.x, goal.z, rules.farLength, rules.farHalf).build(d);
+                    FarMap made = new FarMap(fx, fz, goal.x, goal.z, rules.farLength, rules.farHalf).build(d, old);
                     farFromX = fx;
                     farFromZ = fz;
                     farGoal = goal;
+                    farTerrain = terrain;
                     farMap = made;
                     farState = String.format(", rough map %.0f x %.0f blocks in %.1f s", Math.min(rules.farLength, Math.hypot(goal.x - fx, goal.z - fz)), 2 * rules.farHalf, (made.sampleNanos + made.solveNanos) / 1e9);
-                    LOG.info("[VG] rough map of the terrain ahead: {} points for {} cells in {} s, costs in {} s", made.samples, made.cells, String.format("%.1f", made.sampleNanos / 1e9), String.format("%.1f", made.solveNanos / 1e9));
+                    LOG.info("[VG] rough map of the terrain ahead: {} points for {} cells ({} kept from the last one) in {} s, costs in {} s", made.samples, made.cells, made.kept, String.format("%.1f", made.sampleNanos / 1e9), String.format("%.1f", made.solveNanos / 1e9));
                     if (FarMap.ADAPT_CHECK) LOG.info("[VG] rough map, one point a cell: {}", made.checkReport());
+                }
+                catch (CancellationException e) {
+                    // closed meanwhile: nobody needs it any more
                 }
                 catch (Throwable t) {
                     lastError = "rough map: " + t;
