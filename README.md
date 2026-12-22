@@ -23,6 +23,8 @@ Xaero's Minimap and World Map are optional.
 - `.vgoto wp <name>`
 - `.vgoto speed <b/s>`
 - `.vgoto stop`
+- `.vgoto pause`
+- `.vgoto resume`
 
 ### Terrain prediction
 
