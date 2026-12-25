@@ -59,7 +59,14 @@ public final class XaeroBridge {
     }
 
     private static void refresh() throws Exception {
-        Object support = Class.forName("xaero.map.mods.SupportMods").getField("xaeroMinimap").get(null);
+        Class<?> mods;
+        try {
+            mods = Class.forName("xaero.map.mods.SupportMods");
+        }
+        catch (ClassNotFoundException e) {
+            return; // no World Map, nothing to refresh
+        }
+        Object support = mods.getField("xaeroMinimap").get(null);
         if (support != null) call(support, "requestWaypointsRefresh");
     }
 

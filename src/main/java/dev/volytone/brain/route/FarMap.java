@@ -66,7 +66,7 @@ public final class FarMap {
     public int kept;
     /** {@link #ADAPT}: the cells whose first point is rock, for the next map; and how the cells were asked. */
     private final BitSet firstRock = new BitSet();
-    private final String how = SAMPLES + " " + ADAPT + " " + ADAPT_MARGIN;
+    private final String how;
     /** {@link #ADAPT_CHECK}: per way, the cells one point would decide, those where its count is not the four's, by how much, and those open taken for rock. */
     public final long[] checkSkip = new long[CHECKS], checkWrong = new long[CHECKS], checkOff = new long[CHECKS], checkLost = new long[CHECKS];
     public long openCells;
@@ -95,10 +95,44 @@ public final class FarMap {
         this.uz = uz;
         this.along = along;
         this.half = half;
+        how = SAMPLES + " " + ADAPT + " " + ADAPT_MARGIN;
         Arrays.fill(open, (byte) -1); // -1: outside the corridor, never a way
     }
 
     private final double fx, fz, ux, uz, along, half;
+
+    /** Only what the next map takes over from this one ({@link #build(Density, FarMap)}), without the costs: a fifth of the memory. */
+    private FarMap(FarMap m) {
+        ox = m.ox;
+        oz = m.oz;
+        nx = m.nx;
+        nz = m.nz;
+        gx = m.gx;
+        gz = m.gz;
+        open = m.open;
+        dist = null;
+        fx = m.fx;
+        fz = m.fz;
+        ux = m.ux;
+        uz = m.uz;
+        along = m.along;
+        half = m.half;
+        firstRock.or(m.firstRock);
+        ready = m.ready;
+        how = m.how;
+        cells = m.cells;
+    }
+
+    /** How many columns of cells of this map, not made yet, the other one has. */
+    int shares(FarMap old) {
+        int n = 0;
+        for (int i = 0; i < nx; i++) for (int j = 0; j < nz; j++) if (inCorridor(i, j) && old.has(i + (ox - old.ox) / C, j + (oz - old.oz) / C)) n++;
+        return n;
+    }
+
+    FarMap terrainOnly() {
+        return dist == null ? this : new FarMap(this);
+    }
 
     private int idx(int i, int j, int y) {
         return (i * nz + j) * NY + y;
@@ -310,7 +344,14 @@ public final class FarMap {
         // a bucket queue: costs in quarter blocks
         Bucket b = new Bucket();
         int gi = (int) Math.floor((gx - ox) / C), gj = (int) Math.floor((gz - oz) / C);
-        boolean goalIn = gi >= 0 && gj >= 0 && gi < nx && gj < nz;
+        // (next to a cell of the corridor, not just within nx x nz: that goes on for hundreds of blocks past the corridor's end,
+        // and with a goal in there no cell got a cost at all)
+        boolean goalIn = false;
+        if (gi >= 0 && gj >= 0 && gi < nx && gj < nz) {
+            for (int i = gi - 1; i <= gi + 1; i++) {
+                for (int j = gj - 1; j <= gj + 1; j++) goalIn |= has(i, j);
+            }
+        }
         for (int i = 0; i < nx; i++) {
             for (int j = 0; j < nz; j++) {
                 for (int y = Y_MIN; y <= Y_MAX; y++) {

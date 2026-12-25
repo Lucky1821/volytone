@@ -1,6 +1,7 @@
 package dev.volytone.brain;
 
 import com.volytrafly.modules.movement.volytrafly.VolytraFly;
+import dev.volytone.Pause;
 import dev.volytone.VolytraFlyModes;
 import dev.volytone.api.Brain;
 import dev.volytone.brain.pathing.FlightPathfinder;
@@ -114,7 +115,7 @@ public class BrainImpl implements Brain {
     private final Setting<Integer> computeMs;
     private final Setting<Boolean> allowLowGaps;
     private final Setting<Double> wallAvoidance;
-    private final Setting<Boolean> mineThrough;
+    private final Setting<Boolean> mineThrough, digWhenStuck;
     private final Setting<Integer> mineCost;
     private final Setting<Double> braking;
     private final Setting<Boolean> keepVfSink;
@@ -284,26 +285,6 @@ public class BrainImpl implements Brain {
     private boolean instantOff, ahSuspended;
     private int lastGroundDigAge = -100000;
 
-    /** Anti-Hunger and Speed belong to a flight: turn them on if they're off (once, when the flight starts). */
-    private void enableHelpers() {
-        if (!Tuning.b("helpers.enable", true)) return;
-        try {
-            var ah = Modules.get().get(meteordevelopment.meteorclient.systems.modules.player.AntiHunger.class);
-            if (ah != null && !ah.isActive()) {
-                ah.toggle();
-                m.chatter("Turned Anti-Hunger on.");
-            }
-            var sp = Modules.get().get(meteordevelopment.meteorclient.systems.modules.movement.speed.Speed.class);
-            if (sp != null && !sp.isActive()) {
-                sp.toggle();
-                m.chatter("Turned Speed on.");
-            }
-        }
-        catch (Throwable t) {
-            LOG.warn("[VG] couldn't turn Anti-Hunger / Speed on", t);
-        }
-    }
-
     /** Walking speed on foot (blocks/tick): the Speed module's own speed while it's on. */
     private double walkSpeed() {
         double def = Tuning.d("tunnel.walk.speed", 0.2);
@@ -399,6 +380,7 @@ public class BrainImpl implements Brain {
     /** Ticks since there was last a point of the route in sight. Unlike noCarrotTicks a new route doesn't reset it. */
     private int lostTicks;
     private Vec3d stuckSpot; // where the route was last started over
+    private Vec3d lostAt; // where there was last no way of flying the route
     private int mendTicks, mendCooldown, throwCooldown, mendBelow = -1;
     private BlockPos digOutTarget, digging;
     private Vec3d stillAnchor;
@@ -458,6 +440,7 @@ public class BrainImpl implements Brain {
         this.allowLowGaps = m.allowLowGaps;
         this.wallAvoidance = m.wallAvoidance;
         this.mineThrough = m.mineThrough;
+        this.digWhenStuck = m.digWhenStuck;
         this.mineCost = m.mineCost;
         this.braking = m.braking;
         this.keepVfSink = m.keepVfSink;
@@ -481,7 +464,6 @@ public class BrainImpl implements Brain {
             if (clamped != y) m.warning("Y %d is outside the world, using %d.", y, clamped);
             y = clamped;
         }
-        fixedGoal = null;
         targetX.set(x);
         targetZ.set(z);
         if (y != null) {
@@ -491,11 +473,27 @@ public class BrainImpl implements Brain {
         else arrive.set(Arrive.Land);
 
         if (m.isActive()) {
-            resetRoute();
-            if (mc.player != null) flightStart = mc.player.getEntityPos();
+            newGoal();
             m.info("Now flying to %s.", targetString());
         }
         else m.toggle();
+    }
+
+    /** What belongs to one goal: forgotten when a goto starts, and when it is sent somewhere else in mid-flight. */
+    private void newGoal() {
+        fixedGoal = null;
+        if (mc.player != null) flightStart = mc.player.getEntityPos();
+        emergencyLanding = false;
+        deBest = Double.NaN; // (a goal further away than the last one looked like a dead end)
+        deTrail.clear();
+        guideOffTicks = 0;
+        badSpots.clear();
+        landFails = 0;
+        lostTicks = 0;
+        stuckSpot = lostAt = null;
+        roofStraight = roofWaiting = false; // (it would go on straight at full speed for a tick, whatever the new goal is)
+        progress.clear();
+        resetRoute();
     }
 
     private String targetString() {
@@ -522,6 +520,8 @@ public class BrainImpl implements Brain {
         }
         if (!VolytraFlyModes.keyCheckFound()) m.warning("Volytone doesn't know this version of VolytraFly: the flight may not work properly.");
         resetAgeStamps();
+        hpWorld = mc.world; // (known from here on: a hit during the warm-up counts)
+        lastHp = mc.player.getHealth() + mc.player.getAbsorptionAmount();
         if (!hasElytra()) {
             FindItemResult packed = InvUtils.find(st -> LivingEntity.canGlideWith(st, EquipmentSlot.CHEST), 0, 35);
             if (packed.found()) {
@@ -544,7 +544,6 @@ public class BrainImpl implements Brain {
             vf.toggle();
             m.weEnabledVf = true;
         }
-        enableHelpers();
         LOG.info("[VG] flight settings: logout-on-arrival={}, mine-through-walls={}", logoutOnArrival.get(), mineThrough.get());
 
         dimension = mc.world.getRegistryKey();
@@ -562,25 +561,21 @@ public class BrainImpl implements Brain {
         setbackCap = Double.POSITIVE_INFINITY;
         setbackCapV = Double.POSITIVE_INFINITY;
         ticksSinceSetback = 0;
-        deBest = Double.NaN;
-        deTrail.clear();
         swapCooldown = 0;
-        emergencyLanding = false;
-        badSpots.clear();
-        landFails = 0;
-        fixedGoal = null;
-        flightStart = mc.player.getEntityPos();
+        takeoffFails = 0;
         travelYaw = Float.NaN;
-        lostTicks = 0;
-        stuckSpot = null;
-        guideOffTicks = 0;
+        // (the time since the last flight is no tick; and a ring full of zeros looked like a game at 10 FPS)
+        lastTickNano = 0;
+        java.util.Arrays.fill(dtRing, 50);
+        pairedTicks = false;
         pilot.reset();
-        resetRoute();
+        newGoal();
+        // (now, not after the warm-up: a refused goto leaves a paused one as it is)
+        if (mc.player.isOnGround() && !mc.player.isGliding() && !checkElytra(true)) return;
 
         Vec3d p = mc.player.getEntityPos();
         double dist = Math.hypot(targetX.get() + 0.5 - p.x, targetZ.get() + 0.5 - p.z);
         m.info("Flying to %s (%.0f blocks).", targetString(), dist);
-        progress.clear();
     }
 
     private void resetRoute() {
@@ -607,7 +602,8 @@ public class BrainImpl implements Brain {
         guideWaited = holdSearchTicks = checkIdx = 0;
         replanAhead = false;
         mineModeTicks = 0;
-        tunneling = false;
+        tunneling = autoDig = blockedIn = false;
+        walledIn = 0;
         stallTicks = 0;
         creepTicks = 0;
         mineTicks = 0;
@@ -642,6 +638,11 @@ public class BrainImpl implements Brain {
         if (job != null) job.cancel = true; // (nothing looks at it any more)
         job = null;
         path = new ArrayList<>();
+        // (they held on to the whole world, and to the long route's map, until the next flight)
+        hpWorld = null;
+        space.clear();
+        guideLineOf = progressBy = null;
+        guideLineFrom = null;
         if (m.weEnabledVf && vf != null && vf.isActive() && mc.player != null && mc.player.isOnGround()) vf.toggle();
         m.weEnabledVf = false;
     }
@@ -651,6 +652,17 @@ public class BrainImpl implements Brain {
         holdingForward = false;
         KeyBinding fwd = mc.options.forwardKey;
         fwd.setPressed(Input.isPressed(fwd));
+    }
+
+    // what the steering remembers there may be only what was predicted (it ran into the difference, or stopped short of it)
+    @Override
+    public void chunk(int chunkX, int chunkZ) {
+        pilot.chunkCame(chunkX, chunkZ);
+    }
+
+    @Override
+    public void block(int x, int y, int z) {
+        pilot.changed(x, y, z);
     }
 
     @Override
@@ -847,7 +859,8 @@ public class BrainImpl implements Brain {
             TerrainProvider tpw = TerrainProvider.current();
             // (in lava, burning or being hit: no standing around - everything that deals with that comes after this)
             boolean trouble = mc.player.isInLava() || mc.player.isOnFire() || mc.player.hurtTime > 0;
-            if (mc.player.isGliding() || trouble || tpw == null || tpw.disabledReason() != null) warmupTicks = 0;
+            boolean falling = !mc.player.isOnGround() && mc.player.fallDistance > 1; // (walked off an edge meanwhile)
+            if (mc.player.isGliding() || trouble || falling || tpw == null || tpw.disabledReason() != null) warmupTicks = 0;
             else {
                 warmupTicks--;
                 if (warmupTicks == 0) {
@@ -894,8 +907,7 @@ public class BrainImpl implements Brain {
         }
         lastHp = hp;
         if (hp <= Tuning.d("logout.hp", 8) && mc.player.age - lastHurtAge < 40 && !mc.player.isCreative()) {
-            logout(String.format("Health down to %.1f and still taking damage (%s) - logged out to stay alive.", hp, lastDamageType));
-            m.toggle();
+            logoutPaused(String.format("Health down to %.1f and still taking damage (%s) - logged out to stay alive.", hp, lastDamageType));
             return;
         }
 
@@ -928,12 +940,12 @@ public class BrainImpl implements Brain {
                 return;
             }
             if (!mc.player.isOnGround()) {
-                logout("Elytra gone mid-air - logged out before the fall.");
-                m.toggle();
+                logoutPaused("Elytra gone mid-air - logged out before the fall.");
                 return;
             }
             m.error("No elytra on - stopping.");
-            m.toggle();
+            if (emergencyLanding) logoutPaused("Elytra gone, no spare - logged out on the ground.");
+            else m.toggle();
             return;
         }
         // ---- lava: never just stop - climb out (up, or back along the path), keep trying
@@ -953,7 +965,8 @@ public class BrainImpl implements Brain {
         }
         if (mc.player.isTouchingWater()) {
             m.warning("In water - stopping (the elytra can't fly in water).");
-            m.toggle();
+            if (emergencyLanding) logoutPaused("Elytra worn out, no spare - came down in water and logged out.");
+            else m.toggle();
             return;
         }
 
@@ -990,9 +1003,8 @@ public class BrainImpl implements Brain {
             if (setbackCap >= Math.max(topSpeed(), 1)) setbackCap = Double.POSITIVE_INFINITY;
         }
         if (swapCooldown > 0) swapCooldown--;
-        if (!checkElytra()) return;
-
-        updateGoal();
+        // (another goal: the long route in hand is still the old one's, so nothing more this tick)
+        if (!checkElytra(false) || !updateGoal()) return;
 
         // The elytra just closed in mid-air (the server closes it with every pull-back): our velocity is whatever the
         // glide physics left in it while we were steering by hand - several blocks a tick. Left alone it flings us away
@@ -1053,6 +1065,7 @@ public class BrainImpl implements Brain {
         if (brokeAge.size() > 400) brokeAge.clear();
         updateMining(pos, gliding);
         updateDigOut(pos, gliding);
+        if (autoDig && gliding) dugOut(pos);
         if (rotate.get() == Rotate.ServerOnly && gliding) {
             // the server simulates a vanilla glide from our look direction and deals fly-into-wall damage when THAT hits
             // something: looking straight up/down gives it no forward speed. Every gliding tick - also while hovering to
@@ -1063,12 +1076,19 @@ public class BrainImpl implements Brain {
         if (gliding && phase == Phase.Flying && !watchdog(pos)) return;
 
         // arrived?
-        if (phase == Phase.Flying && pathReachesGoal && !path.isEmpty() && pos.distanceTo(path.getLast()) < 0.9) {
+        // (or already on the goal: a route of one node counts as none, so it hovered there and looked for a longer one for ever)
+        if (phase == Phase.Flying && (pathReachesGoal && !path.isEmpty() && pos.distanceTo(path.getLast()) < 0.9
+            || goalNode != null && pos.distanceTo(Vec3d.ofBottomCenter(goalNode).add(0, NODE_Y, 0)) < 0.9)) {
             if (arrive.get() == Arrive.Hover || hoverOnly) {
+                if (emergencyLanding) { // (never hover on with an elytra that is about to break)
+                    logoutPaused("Elytra worn out, no spare and nowhere safe to land at " + targetString() + " - logged out.");
+                    return;
+                }
+                if (Pause.arrived(m)) return;
                 if (hoverOnly) m.warning("Hovering above %s - nowhere safe to land there.", targetString());
                 m.info("Arrived at %s.", targetString());
                 m.toggle();
-                if (logoutOnArrival.get() && !emergencyLanding) logout("Arrived at " + targetString() + ".");
+                if (logoutOnArrival.get()) logout("Arrived at " + targetString() + ".");
                 return;
             }
             phase = Phase.Landing;
@@ -1081,9 +1101,12 @@ public class BrainImpl implements Brain {
             if (groundTicks >= 2) {
                 BlockPos b = mc.player.getBlockPos();
                 m.info("Landed at %d %d %d.", b.getX(), b.getY(), b.getZ());
+                if (emergencyLanding) {
+                    logoutPaused(String.format("Elytra worn out, no spare - landed at %d %d %d and logged out.", b.getX(), b.getY(), b.getZ()));
+                    return;
+                }
                 m.toggle();
-                if (emergencyLanding) logout(String.format("Elytra worn out, no spare - landed at %d %d %d and logged out.", b.getX(), b.getY(), b.getZ()));
-                else if (logoutOnArrival.get() && !emergencyLanding) logout(String.format("Arrived at %d %d %d.", b.getX(), b.getY(), b.getZ()));
+                if (logoutOnArrival.get()) logout(String.format("Arrived at %d %d %d.", b.getX(), b.getY(), b.getZ()));
                 return;
             }
         }
@@ -1141,9 +1164,10 @@ public class BrainImpl implements Brain {
                     job = new SearchJob(search);
                     try {
                         searchWorker.execute(job);
-                        // most searches take well under a millisecond: wait that long, so that they are used this tick as before
-                        long until = System.nanoTime() + (long) (Tuning.d("search.thread.wait.ms", 2) * 1_000_000L);
-                        while (job.status == FlightPathfinder.Status.RUNNING && System.nanoTime() < until) Thread.onSpinWait();
+                        // with nothing to fly meanwhile: wait a moment, so that a quick one is used this tick. Else it can come with the
+                        // next one (none of 480 searches in flight took less than this)
+                        long until = path.isEmpty() ? System.nanoTime() + (long) (Tuning.d("search.thread.wait.ms", 2) * 1_000_000L) : 0;
+                        while (until != 0 && job.status == FlightPathfinder.Status.RUNNING && System.nanoTime() < until) Thread.onSpinWait();
                     }
                     catch (java.util.concurrent.RejectedExecutionException e) {
                         job.status = FlightPathfinder.Status.FAILED;
@@ -1309,7 +1333,12 @@ public class BrainImpl implements Brain {
     }
 
     /** Swap a worn-out elytra / land before it breaks. False = stopped. */
-    private boolean checkElytra() {
+    /**
+     * The worn elytra: mend it, swap it, or land. False when this tick is over: the flight stopped or got another goal.
+     *
+     * @param starting the goto isn't under way yet, so there is nothing to keep of it
+     */
+    private boolean checkElytra(boolean starting) {
         ItemStack chest = mc.player.getEquippedStack(EquipmentSlot.CHEST);
         if (mendCooldown > 0) mendCooldown--;
         if (mending) return true;
@@ -1348,16 +1377,25 @@ public class BrainImpl implements Brain {
         }
 
         if (!mc.player.isGliding() && phase == Phase.TakeOff) {
+            if (!mc.player.isOnGround()) return true; // closed in mid-air (a pull-back): it has to open again, worn or not
+            if (emergencyLanding) { // down already
+                BlockPos b = mc.player.getBlockPos();
+                logoutPaused(String.format("Elytra worn out, no spare - came down at %d %d %d and logged out.", b.getX(), b.getY(), b.getZ()));
+                return false;
+            }
             m.error("Elytra is at %d durability and there's no spare - not taking off.", durability(chest));
-            m.toggle();
+            // (started in mid-jump, so it was taken, and a paused goto with it: keep it)
+            if (starting || !Pause.pause(m, false)) m.toggle();
             return false;
         }
         if (emergencyLand.get() && !emergencyLanding && phase != Phase.Landing) {
-            emergencyLanding = true;
-            String was = targetString();
+            String was = Pause.breakOff(m); // (on the way back to a pause spot: the goal after it)
             Vec3d p = mc.player.getEntityPos();
             m.warning("Elytra at %d durability and no spare - landing here. Use .vgoto %s to carry on afterwards.", durability(chest), was);
-            m.go(MathHelper.floor(p.x), null, MathHelper.floor(p.z)); // (through Volytone: the goal waypoint moves here too)
+            int x = MathHelper.floor(p.x), z = MathHelper.floor(p.z);
+            m.goTo(x, null, z, x, null, z); // (through Volytone: the goal waypoint moves here too)
+            emergencyLanding = true; // (after it: a new goal clears it)
+            return false;
         }
         return true;
     }
@@ -1391,23 +1429,29 @@ public class BrainImpl implements Brain {
         // (only the end of what is known: a chunk on the route that never comes must not switch this off)
         boolean atFrontierEnd = pathEndsAtFrontier && !path.isEmpty() && pos.distanceTo(path.getLast()) < 4
             || roofStraight && roofWaiting; // (on the roof, at the edge of a chunk that hasn't loaded yet)
-        if (atFrontierEnd || setbackTicks > 0) return true;
+        if (atFrontierEnd || setbackTicks > 0 || blockedIn) return true; // (blocked in: said so already, and it goes on looking)
         leaveGuide("no progress for 10 seconds");
         if (++stuckStrikes >= 4) {
             snapAge = -10000;
             snapshot("stuck 40 s - starting over");
             boolean again = stuckSpot != null && pos.distanceTo(stuckSpot) < 4;
             boolean waiting = waitingForChunks(pos, 4); // nothing to dig for, then
+            // (right by the goal it may be the goal that is walled in, not us)
+            boolean dig = digWhenStuck.get() && !waiting && (goalNode == null || pos.distanceTo(Vec3d.ofCenter(goalNode)) > Tuning.d("stuck.dig.goal", 48));
             stuckSpot = pos;
             stuckStrikes = 0;
             resetRoute();
+            if (dig) {
+                digOutAlone(pos);
+                digSaid = true;
+            }
             // the very place it started over last time: one more route from here won't do it either - dig straight out
-            if (again && mineThrough.get() && !waiting && startTunnel()) return true;
-            m.warning("Stuck for 40 seconds - starting the route over%s.", mineThrough.get() ? " (digging allowed)" : "");
-            if (mineThrough.get()) startDigging("Digging allowed while getting unstuck.");
+            if (again && mayDig() && !waiting && startTunnel()) return true;
+            m.warning("Stuck for 40 seconds - starting the route over%s.", mayDig() ? " (digging allowed)" : "");
+            if (mayDig()) startDigging("Digging allowed while getting unstuck.");
             return true;
         }
-        if (mineThrough.get() && mineModeTicks == 0) {
+        if (mayDig() && mineModeTicks == 0) {
             startDigging("Not getting any closer - planning a new route (digging through if there's no way around).");
             return true;
         }
@@ -1496,7 +1540,8 @@ public class BrainImpl implements Brain {
         pilotHitAge = -100000;
         blockedAge = -100000;
         lastHurtAge = lastBrokeAge = glideCloseAge = lavaLogAge = startSentAge = snapAge = setbackMsgAge = loopLogAge = tunnelEndAge = footSetbackAge
-            = unplannedLogAge = pairedWarnAge = exitCacheAge = -100000;
+            = unplannedLogAge = pairedWarnAge = exitCacheAge = waitMsgAge = -100000;
+        if (mc.player == null || instantOffAge > mc.player.age) instantOffAge = -100000; // (not in the same world: that minute goes on)
         pendingStartAge = -1;
         srvGlide = -1;
         srvSeenTrue = false; // (unknown again: trust our own glide flag until the server next says something)
@@ -1773,7 +1818,7 @@ public class BrainImpl implements Brain {
     /** The last thing we touched was lava or a fire: no elytra before we've stood on a good block (6b6t doesn't open it). */
     private boolean needBlock;
     private int goodTicks;
-    private BlockPos fireStep; // the cell we're walking to, out of the fire
+    private BlockPos fireStep; // the cell we're walking to, out of the fire or to where there is room to take off
 
     /** Is any part of us in a fire? */
     private boolean standsInFire() {
@@ -1792,25 +1837,7 @@ public class BrainImpl implements Brain {
     /** On the ground in a fire: walk to the nearest block without one; put it out when there is none. False: can't do either. */
     private boolean leaveFire() {
         BlockPos feet = BlockPos.ofFloored(mc.player.getX(), mc.player.getY() + 0.2, mc.player.getZ());
-        fireStep = SafeGround.next(feet, Tuning.i("takeoff.fire.range", 8), new SafeGround.Cells() {
-            @Override
-            public boolean open(int x, int y, int z) {
-                BlockPos q = new BlockPos(x, y, z);
-                BlockState st = mc.world.getBlockState(q);
-                return st.getFluidState().isEmpty() && st.getCollisionShape(mc.world, q).isEmpty();
-            }
-
-            @Override
-            public boolean floor(int x, int y, int z) {
-                BlockPos q = new BlockPos(x, y, z);
-                return !mc.world.getBlockState(q).getCollisionShape(mc.world, q).isEmpty();
-            }
-
-            @Override
-            public boolean fire(int x, int y, int z) {
-                return isFire(new BlockPos(x, y, z));
-            }
-        });
+        fireStep = SafeGround.next(feet, Tuning.i("takeoff.fire.range", 8), new Ground(true));
         if (fireStep == null) {
             takeoffDoing = "in a fire with nowhere to go: putting it out";
             return isFire(feet) && dig(feet);
@@ -1819,6 +1846,47 @@ public class BrainImpl implements Brain {
         if (fireStep.getY() > feet.getY()) mc.player.jump();
         walkToFireStep();
         return true;
+    }
+
+    /**
+     * On the ground where it is too low to take off, and nothing to dig: walk to the nearest place with room. (It jumped on the
+     * spot in there, and no new route could change that.) False: there is none.
+     */
+    private boolean leaveLowSpot(BlockPos feet) {
+        fireStep = SafeGround.next(feet, Tuning.i("takeoff.room.range", 12), new Ground(false),
+            p -> roomToTakeOff(p) && !FlightPathfinder.blocks(mc.world, p.up(3), mc.world.getBlockState(p.up(3))));
+        if (fireStep == null) return false;
+        takeoffDoing = "walking to where there is room, by " + fireStep.toShortString();
+        if (fireStep.getY() > feet.getY()) mc.player.jump();
+        walkToFireStep();
+        return true;
+    }
+
+    /** The world, for someone on foot. */
+    private final class Ground implements SafeGround.Cells {
+        private final boolean throughFire;
+
+        private Ground(boolean throughFire) {
+            this.throughFire = throughFire;
+        }
+
+        @Override
+        public boolean open(int x, int y, int z) {
+            BlockPos q = new BlockPos(x, y, z);
+            BlockState st = mc.world.getBlockState(q);
+            return st.getFluidState().isEmpty() && st.getCollisionShape(mc.world, q).isEmpty() && (throughFire || !isFire(q));
+        }
+
+        @Override
+        public boolean floor(int x, int y, int z) {
+            BlockPos q = new BlockPos(x, y, z);
+            return !mc.world.getBlockState(q).getCollisionShape(mc.world, q).isEmpty();
+        }
+
+        @Override
+        public boolean fire(int x, int y, int z) {
+            return isFire(new BlockPos(x, y, z));
+        }
     }
 
     private void walkToFireStep() {
@@ -1885,7 +1953,7 @@ public class BrainImpl implements Brain {
         // server close the elytra in the hole, land, and start again - which is what 20% of the time went on in solid
         // rock.
         boolean rockAhead = false;
-        if (mc.player.isOnGround() && mineThrough.get() && !force && Tuning.b("walk.rock.ahead", false) && path.size() - pathIdx > 1) {
+        if (mc.player.isOnGround() && mayDig() && !force && Tuning.b("walk.rock.ahead", false) && path.size() - pathIdx > 1) {
             int i0 = nearestIndex(tp, Math.max(0, pathIdx - 4), Math.min(path.size(), pathIdx + 8));
             for (int k = i0 + 1; k <= Math.min(path.size() - 1, i0 + Tuning.i("walk.rock.nodes", 4)); k++) {
                 BlockPos c = BlockPos.ofFloored(path.get(k));
@@ -1903,7 +1971,7 @@ public class BrainImpl implements Brain {
             takeoffDoing = "settling on the ground before walking";
             return;
         }
-        if ((!force || crawlingNow) && (tunneling || crawlingNow || rockAhead || noRoomTicks > Tuning.i("walk.noroom.ticks", 20)) && mineThrough.get() && mc.player.isOnGround() && walkTunnel()) {
+        if ((!force || crawlingNow) && (tunneling || crawlingNow || rockAhead || noRoomTicks > Tuning.i("walk.noroom.ticks", 20)) && mayDig() && mc.player.isOnGround() && walkTunnel()) {
             takeoffDoing = "walking the tunnel (path " + pathIdx + "/" + path.size() + ", tunneling=" + tunneling + ", crawling=" + crawlingNow + ", noRoom=" + noRoomTicks + ")";
             return;
         }
@@ -1932,7 +2000,7 @@ public class BrainImpl implements Brain {
                     groundNudge = new Vec3d((cx - px) / off * sp, 0, (cz - pz) / off * sp);
                     takeoffDoing = "crawling: moving under the open column";
                 }
-                else if (t != null && mineThrough.get()) {
+                else if (t != null && mayDig()) {
                     dig(t);
                     takeoffDoing = "crawling: digging " + t.toShortString() + " to stand up";
                 }
@@ -1949,6 +2017,7 @@ public class BrainImpl implements Brain {
             // A low ceiling is no reason to dig: the elytra only needs us OFF the ground, and a hop of a few centimetres
             // under a 2-high ceiling is that. (Digging headroom before every take-off was the biggest single cause of
             // standing still: 7% of flight time.) One failed round of jumps and we dig after all.
+            fireStep = null;
             boolean lowJump = (!headroom || !roomToTakeOff(feet)) && takeoffFails < 1 && Tuning.b("takeoff.low", false)
                 && mc.world.isSpaceEmpty(mc.player, body.stretch(0, 0.15, 0));
             if ((!headroom || !roomToTakeOff(feet)) && !lowJump) {
@@ -1964,7 +2033,7 @@ public class BrainImpl implements Brain {
                     return;
                 }
                 // 2) dig what's over our head (any block the body would hit on a jump), then towards where we're going
-                if (mineThrough.get()) {
+                if (mayDig()) {
                     BlockPos t = null;
                     Box up = body.stretch(0, 1.3, 0);
                     for (BlockPos b : BlockPos.iterate(MathHelper.floor(up.minX), MathHelper.floor(body.maxY), MathHelper.floor(up.minZ),
@@ -1981,6 +2050,12 @@ public class BrainImpl implements Brain {
                         return;
                     }
                 }
+                // 3) go to where there is room
+                if (!force && !settled) {
+                    takeoffDoing = "settling on the ground before walking";
+                    return;
+                }
+                if (!force && leaveLowSpot(feet)) return;
                 if (mc.player.age % 100 == 0) {
                     snapAge = -10000;
                     snapshot("no room to take off, nothing to dig");
@@ -1991,7 +2066,7 @@ public class BrainImpl implements Brain {
                 if (++jumps > 8) {
                     jumps = 0;
                     takeoffFails++;
-                    m.warning("Couldn't take off after 8 tries (%d) - trying again%s.", takeoffFails, mineThrough.get() ? ", digging upwards" : "");
+                    m.warning("Couldn't take off after 8 tries (%d) - trying again%s.", takeoffFails, mayDig() ? ", digging upwards" : "");
                     snapAge = -10000;
                     snapshot("takeoff failed x" + takeoffFails);
                 }
@@ -2085,12 +2160,14 @@ public class BrainImpl implements Brain {
 
     // ------------------------------------------------------------------ goal / search
 
-    private void updateGoal() {
-        if (--goalCheckAge > 0) return;
+    /** False when the goto was sent on to another goal instead. */
+    private boolean updateGoal() {
+        if (--goalCheckAge > 0) return true;
         goalCheckAge = 20;
 
         int tx = targetX.get(), tz = targetZ.get();
         BlockPos g = null;
+        boolean hovering = hoverOnly;
         if (fixedGoal != null) {
             hoverOnly = false;
             g = fixedGoal;
@@ -2102,7 +2179,8 @@ public class BrainImpl implements Brain {
                 g = landingPlace(tx, tz);
                 if (g == null && landPending) { // the long route is about to say where
                     goalCheckAge = 5;
-                    return;
+                    hoverOnly = hovering;
+                    return true;
                 }
                 if (g == null && hoverInstead != null) {
                     // no way to any landing spot: hover as close as we can get instead of digging to one (digging costs too much time)
@@ -2115,7 +2193,10 @@ public class BrainImpl implements Brain {
                     g = nearestOpen(tx, y, tz);
                     hoverOnly = g != null;
                 }
+                else if (hovering && g.equals(goalNode)) hoverOnly = true; // (still that spot in the air: no place to land on)
             }
+            // (flying back to where it was paused, and that spot is closed now: near enough)
+            if (g == null && arrive.get() == Arrive.Hover && Pause.arrived(m)) return false;
             if (!landingWarned && (g == null || hoverOnly)) {
                 landingWarned = true;
                 if (g == null) m.warning(arrive.get() == Arrive.Hover ? "%s is inside blocks - pick another height." : "Nowhere to land or hover at %s.", targetString());
@@ -2133,13 +2214,18 @@ public class BrainImpl implements Brain {
                 replanAhead = true;
                 search = null; // it doesn't know where exactly to go
             }
-            else replanNow = true;
+            else {
+                replanNow = true;
+                // (with nothing to fly meanwhile: one begun a moment too early went through all the air there is, 3 s of hovering)
+                if (path.isEmpty()) search = null;
+            }
             if (first && arrive.get() == Arrive.Land) m.chatter("Landing spot: %d %d %d.", g.getX(), g.getY(), g.getZ());
             if (arrive.get() == Arrive.Land && !landingWarned && fixedGoal == null && Math.hypot(g.getX() - tx, g.getZ() - tz) > LAND_NEAR + 1) {
                 landingWarned = true;
                 m.warning("No way to a landing spot right at %s - landing %d blocks away.", targetString(), Math.round(Math.hypot(g.getX() - tx, g.getZ() - tz)));
             }
         }
+        return true;
     }
 
     private BlockPos nearestOpen(int x, int y, int z) {
@@ -2733,20 +2819,39 @@ public class BrainImpl implements Brain {
             if (ext == path && pathIdx >= path.size() - 6) replanNow = true; // nearly at the end and nothing beyond it: replan from here
             return;
         }
+        if (s == FlightPathfinder.Status.FOUND && done.path().size() == 1) {
+            // in the goal's block already, or right beside it: that last bit is the route (it counted as no way at all)
+            path = new ArrayList<>(List.of(mc.player.getEntityPos(), Vec3d.ofBottomCenter(done.path().getFirst()).add(0, NODE_Y, 0)));
+            pathReachesGoal = true;
+            pathEndsAtFrontier = pathUsesPrediction = false;
+            pathIdx = noCarrotTicks = ticksSinceSearch = failures = trappedSearches = 0;
+            return;
+        }
         boolean nowhere = s == FlightPathfinder.Status.FAILED || done.path().size() < 2
             || (s == FlightPathfinder.Status.PARTIAL && !done.endsAtFrontier() && done.bestGain() < Tuning.d("trapped.gain", 8));
         trappedSearches = nowhere ? trappedSearches + 1 : 0;
-        if (nowhere && trappedSearches >= Tuning.i("trapped.searches", 2) && mineThrough.get() && startTunnel()) return;
+        if (noteWalledIn(nowhere && done.exhausted())) {
+            startDigging(null); // (said when it has found where)
+            return;
+        }
+        // (walled in, and not even digging finds a way: looking again won't change that)
+        boolean sure = trappedSearches >= Tuning.i("trapped.searches", 2) || walledIn > 0 && done.digs();
+        if (nowhere && sure && mayDig() && startTunnel()) return;
+        if (blockedIn) { // (it goes on by itself once somebody opens it)
+            retryIn = 20;
+            replanNow = true;
+            return;
+        }
         if (s == FlightPathfinder.Status.FAILED || done.path().size() < 2) {
-            if (mineThrough.get() && mineModeTicks == 0) {
+            if (mayDig() && mineModeTicks == 0) {
                 startDigging("No way around - digging through.");
                 return;
             }
             failures++;
             if (failures >= 8) {
                 failures = 0;
-                m.warning("Can't find a way from here yet - retrying%s.", mineThrough.get() ? " with digging" : "");
-                if (mineThrough.get()) startDigging("Digging allowed: no route found.");
+                m.warning("Can't find a way from here yet - retrying%s.", mayDig() ? " with digging" : "");
+                if (mayDig()) startDigging("Digging allowed: no route found.");
                 retryIn = 40;
                 return;
             }
@@ -2768,6 +2873,10 @@ public class BrainImpl implements Brain {
                 LOG.info("[VG] the route from the tunnel's end gets no nearer ({} vs {} blocks from the destination) - tunnelling on", String.format("%.0f", dEnd), String.format("%.0f", dHere));
                 if (startTunnel()) return;
             }
+        }
+        if (autoDig && !digSaid && done.digs()) {
+            digSaid = true;
+            m.warning("Walled in - digging out.");
         }
         failures = 0;
         ticksSinceSearch = 0;
@@ -2980,7 +3089,11 @@ public class BrainImpl implements Brain {
                 if (waiting) want = Vec3d.ZERO;
                 else {
                     lostTicks += 4; // (counts as trying to move: see updateDigOut)
-                    if (++noCarrotTicks == 3) replanNow = true;
+                    // (at once, the first time here: what is left of this route is no use, and a new one takes a tenth of a second)
+                    if (++noCarrotTicks == 3 || lostAt == null || pos.distanceTo(lostAt) > 4) {
+                        lostAt = pos;
+                        replanNow = true;
+                    }
                     creepTicks = Math.max(creepTicks, Tuning.i("pilot.creep.ticks", 10));
                     want = creepAlong(pos, creepSpeed);
                 }
@@ -3378,11 +3491,65 @@ public class BrainImpl implements Brain {
         return best;
     }
 
+    /** Digging out by itself (dig-when-stuck): until it is out it goes on as with mine-through-walls. */
+    private boolean autoDig, digSaid;
+    /** Walled in by what can't be dug (obsidian, bedrock...): said so, and waiting for a way out. */
+    private boolean blockedIn;
+    /** Searches in a row that knew every place it can get to, and none of them on the way. */
+    private int walledIn;
+    private int walledInAge;
+    private Vec3d autoDigFrom = Vec3d.ZERO;
+
+    private boolean mayDig() {
+        return mineThrough.get() || autoDig;
+    }
+
+    /** True when it has to start digging: no way out, and that for 2 seconds (one such search now and then is nothing). */
+    private boolean noteWalledIn(boolean closed) {
+        if (!closed) {
+            walledIn = 0;
+            blockedIn = false;
+            return false;
+        }
+        if (walledIn++ == 0) walledInAge = mc.player.age;
+        if (mayDig() || !digWhenStuck.get() || mc.player.isInLava() || mc.player.isTouchingWater()) return false;
+        if (walledIn < Tuning.i("walled.searches", 3) || mc.player.age - walledInAge < Tuning.i("walled.ticks", 40)) return false;
+        digOutAlone(mc.player.getEntityPos());
+        return true;
+    }
+
+    private void digOutAlone(Vec3d pos) {
+        autoDig = true;
+        digSaid = false;
+        autoDigFrom = pos;
+        trappedSearches = takeoffStill = 0;
+        LOG.info("[VG] stuck at ({}) - digging out by itself", v(pos));
+    }
+
+    /** Out again, and nothing more to dig on the way: from here on it flies as before. */
+    private void dugOut(Vec3d pos) {
+        if (tunneling || mineTarget != null || digOutTarget != null || digging != null || phase != Phase.Flying || path.isEmpty() && !roofStraight
+            || pos.distanceTo(autoDigFrom) < Tuning.d("dug.out.blocks", 8)) return;
+        for (int i = Math.max(0, pathIdx); i < path.size(); i++) {
+            BlockPos b = BlockPos.ofFloored(path.get(i));
+            if (plannedMine.contains(b.asLong()) && FlightPathfinder.blocks(mc.world, b, mc.world.getBlockState(b))) return;
+        }
+        autoDig = false;
+        mineModeTicks = 0;
+        LOG.info("[VG] out again at ({})", v(pos));
+    }
+
+    /** What keeps a tunnel from being dug here, if it is the block itself (and not lava next to it). */
+    private static void noteHard(java.util.Set<String> hard, BlockPos b, BlockState st) {
+        float h = st.getHardness(mc.world, b);
+        if (h < 0 || h >= 20 || st.hasBlockEntity()) hard.add(net.minecraft.registry.Registries.BLOCK.getId(st.getBlock()).getPath().replace('_', ' '));
+    }
+
     private void startDigging(String msg) {
         mineModeTicks = Tuning.i("dig.mode.ticks", 600); // then plain flying again
         retryIn = 0;
         replanNow = true;
-        m.warning(msg);
+        if (msg != null) m.warning(msg);
         LOG.info("[VG] dig mode on at ({})", v(mc.player.getEntityPos()));
     }
 
@@ -3455,8 +3622,16 @@ public class BrainImpl implements Brain {
         AutoReconnect ar = Modules.get().get(AutoReconnect.class);
         if (ar != null && ar.isActive()) ar.toggle();
         LOG.info("[VG] logging out: {}", why);
-        if (m.isActive()) m.safetyLogout = true; // (paused, but not resumed by itself)
         mc.player.networkHandler.onDisconnect(new DisconnectS2CPacket(Text.literal("[Volytone] " + m.censor(why))));
+    }
+
+    /**
+     * Log out in the middle of a goto, to stay alive: it stays paused (pause-on-logout), but doesn't resume by itself. The log
+     * out comes first. (GameLeftEvent is too late for the pause: the flight is over by then.)
+     */
+    private void logoutPaused(String why) {
+        logout(why);
+        if (m.isActive() && !(m.pauseOnLogout.get() && Pause.pause(m, false))) m.toggle();
     }
 
     /** Blocks between our feet and the first solid block below (up to max); -1 if nothing / lava first. */
@@ -3647,6 +3822,7 @@ public class BrainImpl implements Brain {
         int maxLen = Tuning.i("tunnel.max", 40);
         List<Vec3d> best = null;
         int bestDir = -1;
+        java.util.TreeSet<String> hard = new java.util.TreeSet<>(java.util.Comparator.reverseOrder()); // (obsidian before bedrock)
         for (int oi : order) {
             int[] d = dirs[oi];
             ArrayList<Vec3d> pts = new ArrayList<>();
@@ -3666,10 +3842,16 @@ public class BrainImpl implements Brain {
                     BlockPos head = c.up();
                     BlockState hs = mc.world.getBlockState(head);
                     if (!hs.getFluidState().isEmpty()) break;
-                    if (FlightPathfinder.blocks(mc.world, head, hs) && (noMine.contains(head.asLong()) || !FlightPathfinder.minable(mc.world, head, hs))) break;
+                    if (FlightPathfinder.blocks(mc.world, head, hs) && (noMine.contains(head.asLong()) || !FlightPathfinder.minable(mc.world, head, hs))) {
+                        noteHard(hard, head, hs);
+                        break;
+                    }
                 }
                 if (FlightPathfinder.blocks(mc.world, c, st)) {
-                    if (noMine.contains(c.asLong()) || !FlightPathfinder.minable(mc.world, c, st)) break;
+                    if (noMine.contains(c.asLong()) || !FlightPathfinder.minable(mc.world, c, st)) {
+                        noteHard(hard, c, st);
+                        break;
+                    }
                     rock++;
                     airRun = 0;
                 }
@@ -3689,7 +3871,11 @@ public class BrainImpl implements Brain {
             }
         }
         if (best == null) {
-            LOG.info("[VG] trapped at ({}) but no direction is safe to tunnel", v(mc.player.getEntityPos()));
+            LOG.info("[VG] trapped at ({}) but no direction is safe to tunnel {}", v(mc.player.getEntityPos()), hard);
+            if (walledIn > 0 && !blockedIn) {
+                blockedIn = true;
+                m.error(hard.isEmpty() ? "Walled in, and nothing here is safe to dig." : "Walled in by " + String.join(" and ", hard) + " - can't dig out.");
+            }
             return false;
         }
         path = best;
@@ -3698,7 +3884,8 @@ public class BrainImpl implements Brain {
         pathReachesGoal = false;
         pathEndsAtFrontier = false;
         noCarrotTicks = 0;
-        tunneling = true;
+        tunneling = digSaid = true;
+        blockedIn = false;
         mineModeTicks = Math.max(mineModeTicks, 1200);
         search = null;
         ticksSinceSearch = 0;
@@ -3862,7 +4049,7 @@ public class BrainImpl implements Brain {
             creepTicks = Tuning.i("creep.ticks", 60);
             replanNow = true;
         }
-        if (stillTicks < Tuning.i("still.dig.ticks", 60) || !mineThrough.get()) return;
+        if (stillTicks < Tuning.i("still.dig.ticks", 60) || !mayDig()) return;
         stillTicks = 0;
 
         Vec3d toward = path.get(Math.min(path.size() - 1, pathIdx + 1));
@@ -3926,7 +4113,7 @@ public class BrainImpl implements Brain {
                 replanNow = true;
                 return;
             }
-            if (!mineThrough.get() || noMine.contains(feet.asLong()) || !FlightPathfinder.minable(mc.world, feet, st)) {
+            if (!mayDig() || noMine.contains(feet.asLong()) || !FlightPathfinder.minable(mc.world, feet, st)) {
                 replanNow = true; // something's in the way that we won't dig: plan around it
                 tunneling = false;
                 return;
@@ -4035,6 +4222,10 @@ public class BrainImpl implements Brain {
         LOG.info("[VG] can't get down onto the landing spot {} ({} ticks, {} blocks from it) - trying another", goalNode == null ? "?" : goalNode.toShortString(), landTicks, String.format("%.2f", d));
         if (goalNode != null) badSpots.add(goalNode.asLong());
         if (++landFails >= 3) {
+            if (emergencyLanding) {
+                logoutPaused("Elytra worn out, no spare and no way down to a landing spot near " + targetString() + " - logged out.");
+                return false;
+            }
             m.warning("Couldn't get down onto any landing spot near %s - stopped, hovering here.", targetString());
             m.toggle();
             return false;
@@ -4043,6 +4234,7 @@ public class BrainImpl implements Brain {
         goalNode = null;
         landSpots = null;
         goalCheckAge = 0;
+        search = null; // (a way to the spot just given up)
         path = new ArrayList<>();
         pathIdx = 0;
         pathReachesGoal = false;

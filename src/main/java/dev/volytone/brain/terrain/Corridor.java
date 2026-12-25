@@ -83,6 +83,17 @@ final class Corridor {
         return cells.length;
     }
 
+    /** How many chunks of the band, from the first one on, are at most so far ahead (chunks). */
+    int until(double ahead) {
+        int lo = 0, hi = cells.length;
+        while (lo < hi) {
+            int mid = lo + hi >>> 1;
+            if ((cells[mid] >>> 32) / 1024.0 - 1 <= ahead) lo = mid + 1;
+            else hi = mid;
+        }
+        return lo;
+    }
+
     /** Chunk i of the band, as an offset from the one it starts from. */
     int dx(int i) {
         return (int) (cells[i] >>> 16 & 0xFFFF) - 32768;

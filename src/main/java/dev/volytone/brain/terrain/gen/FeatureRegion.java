@@ -34,6 +34,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 import java.util.function.LongConsumer;
 
 /**
@@ -169,7 +170,7 @@ final class FeatureRegion {
         for (int dx = -1; dx <= 1; dx++) {
             for (int dz = -1; dz <= 1; dz++) {
                 Slot e = entry(cx + dx, cz + dz);
-                if (e.flow == null) e.flow = e.springs.isEmpty() ? new long[0] : new LavaFlow(this::forLava).run(e.springs.toLongArray());
+                if (e.flow == null) e.flow = e.springs.isEmpty() ? new long[0] : flow(cx + dx, cz + dz, e);
                 for (long l : e.flow) {
                     if (BlockPos.unpackLongX(l) >> 4 == cx && BlockPos.unpackLongZ(l) >> 4 == cz) out.accept(l);
                 }
@@ -178,10 +179,22 @@ final class FeatureRegion {
     }
 
     private final BlockPos.Mutable cell = new BlockPos.Mutable();
+    private final Slot[] round = new Slot[9]; // the chunk whose springs are flowing and its neighbours (null: not made)
+    private int roundX, roundZ;
+
+    private long[] flow(int cx, int cz, Slot e) {
+        roundX = cx - 1;
+        roundZ = cz - 1;
+        for (int i = 0; i < 9; i++) round[i] = chunks.get(ChunkPos.toLong(roundX + i / 3, roundZ + i % 3));
+        long[] flow = new LavaFlow(this::forLava).run(e.springs.toLongArray());
+        java.util.Arrays.fill(round, null);
+        return flow;
+    }
 
     /** A cell as lava sees it ({@link LavaFlow.Cells}). */
     private int forLava(int x, int y, int z) {
-        Slot e = y < 0 || y >= ROOF_TOP ? null : chunks.get(ChunkPos.toLong(x >> 4, z >> 4));
+        int rx = (x >> 4) - roundX, rz = (z >> 4) - roundZ;
+        Slot e = y < 0 || y >= ROOF_TOP ? null : rx >= 0 && rx <= 2 && rz >= 0 && rz <= 2 ? round[rx * 3 + rz] : chunks.get(ChunkPos.toLong(x >> 4, z >> 4));
         if (e == null) return LavaFlow.BLOCKED;
         if (y < VanillaNetherGenerator.LOW) return LavaFlow.SOURCE; // not made: the lava sea, where a fall ends
         BlockState st = e.chunk.getBlockState(cell.set(x, y, z));
@@ -206,8 +219,12 @@ final class FeatureRegion {
         return new FutureTask<>(() -> terrain.terrain(ChunkPos.getPackedX(k), ChunkPos.getPackedZ(k)));
     }
 
+    /** Nobody needs the chunks any more ({@link VanillaNetherGenerator#close}). */
+    volatile boolean closed;
+
     /** The terrain of a chunk: made ahead, or now. */
     private ProtoChunk made(long k) {
+        if (closed) throw new IllegalStateException("closed");
         FutureTask<ProtoChunk> mine = task(k), t = ahead.putIfAbsent(k, mine);
         if (t == null) (t = mine).run();
         try {
@@ -226,9 +243,10 @@ final class FeatureRegion {
 
     /**
      * On a second thread: make the terrain that the next chunks will need, while the first thread decorates. Terrain is more
-     * than half of the work, and no chunk's terrain depends on another one's.
+     * than half of the work, and no chunk's terrain depends on another one's. Until stop says so: never interrupted, as making
+     * terrain can read the game's jar (see TerrainProvider.stop).
      */
-    void prepare(long[] next) {
+    void prepare(long[] next, BooleanSupplier stop) {
         int r = FEATURES ? 2 : 0;
         // what was made for a way the flight doesn't take any more
         ahead.entrySet().removeIf(e -> e.getValue().isDone() && !near(e.getKey(), next, r));
@@ -236,7 +254,7 @@ final class FeatureRegion {
             for (int i = 0; i < (2 * r + 1) * (2 * r + 1); i++) {
                 long k = ChunkPos.toLong(ChunkPos.getPackedX(key) + i / (2 * r + 1) - r, ChunkPos.getPackedZ(key) + i % (2 * r + 1) - r);
                 if (here.contains(k) || ahead.containsKey(k)) continue;
-                if (ahead.size() >= STORE || Thread.currentThread().isInterrupted()) return;
+                if (ahead.size() >= STORE || stop.getAsBoolean()) return;
                 FutureTask<ProtoChunk> t = task(k);
                 if (ahead.putIfAbsent(k, t) == null) t.run();
             }

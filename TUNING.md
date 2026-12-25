@@ -58,7 +58,6 @@ What each one does is explained in the source where it is used: search `brain/Br
 | `glide.desync.fix` | true/false | `true` |
 | `glide.wait.confirm` | true/false | `true` |
 | `glide.wait.sink` | number | `0.0` |
-| `helpers.enable` | true/false | `true` |
 | `hover.lava.clear` | number | `1.5` |
 | `hover.lava.rise` | number | `0.15` |
 | `land.max.ticks` | whole number | `400` |

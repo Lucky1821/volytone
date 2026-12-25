@@ -1,5 +1,6 @@
 package dev.volytone.brain.pathing;
 
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import net.minecraft.util.math.Vec3d;
 
 import java.util.Arrays;
@@ -30,6 +31,16 @@ public final class Pilot {
 
         /** What nobody knows anything about counts as SOLID. */
         int at(int x, int y, int z);
+
+        /** The 16 blocks from this one up, a bit each: the solid ones in the low half, lava in the high half. */
+        default int column(int x, int y, int z) {
+            int bits = 0;
+            for (int k = 0; k < 16; k++) {
+                int what = at(x, y + k, z);
+                if (what != OPEN) bits |= 1 << (what == LAVA ? k + 16 : k);
+            }
+            return bits;
+        }
 
         /** Is this chunk really there, and not only expected to look like this? */
         default boolean loaded(int chunkX, int chunkZ) {
@@ -140,6 +151,11 @@ public final class Pilot {
     private int longest;
     /** The first of SPEED that makes a difference now: the faster ones can't be reached before the plan ends. */
     private int fastest;
+    /** The last piece of the plan that gets played, and the last of SPEED that counts as the top speed. */
+    private int lastPiece, topped;
+    /** The versions played in this tick, and the best of them: see {@link #version}. */
+    private final LongOpenHashSet versions = new LongOpenHashSet();
+    private long bestVersion;
     private Vec3d aim, move;
     private double gap;
     private int tried;
@@ -192,6 +208,11 @@ public final class Pilot {
         rooms.forget(x, y, z);
     }
 
+    /** This chunk has just come from the server: it may not be what was expected there. */
+    public void chunkCame(int chunkX, int chunkZ) {
+        rooms.forgetChunk(chunkX, chunkZ);
+    }
+
     /** A new flight, or the old one goes on somewhere else. */
     public void reset() {
         rooms.clear();
@@ -226,6 +247,9 @@ public final class Pilot {
         longest = Math.max(PIECE, Math.min(LONGEST, (int) (230 / Math.max(1, reach))));
         fastest = 0;
         while (fastest < SPEED.length - 1 && SPEED[fastest + 1] >= reach) fastest++;
+        topped = 0;
+        while (topped < SPEED.length - 1 && SPEED[topped + 1] >= top) topped++;
+        versions.clear();
 
         // the stop planned a tick ago: there is always at least that
         double[] swap = oldStop;
@@ -242,6 +266,7 @@ public final class Pilot {
             look[PIECES - 1] = 0;
             speed[PIECES - 1] = speed[PIECES - 2];
         }
+        lastPiece = Math.min(PIECES - 1, (longest - 1 + flown) / PIECE);
         copy();
         attempt(pos, last, at);
 
@@ -327,10 +352,29 @@ public final class Pilot {
         return (int) ((random & 0xFFFFFFFFL) * n >>> 32);
     }
 
+    /**
+     * The version under test as a number: a byte for each piece that gets played, the first one on top. Versions with the same
+     * number are flown the same way: the pieces after that and speeds beyond the top speed make no difference.
+     */
+    private long version() {
+        long v = 0;
+        for (int i = 0; i <= lastPiece; i++) v |= (long) (tryLook[i] << 4 | Math.max(topped, trySpeed[i])) << 56 - 8 * i;
+        return v;
+    }
+
     /** Play the version under test, and take it when it is the best so far and can still be stopped after its first move. */
     private void attempt(Vec3d pos, Vec3d last, int at) {
         tried++;
-        double score = play(pos.x, pos.y, pos.z, last.x, last.y, last.z, at, 0, longest, best);
+        // a third to a half of them have been played in this tick already: they were no better than the best or couldn't be stopped,
+        // and that hasn't changed
+        long version = version();
+        if (!versions.add(version)) return;
+        // up to the first piece that is different it goes the way of the best one: play it from there on
+        int from = best == Double.NEGATIVE_INFINITY ? 0 : Long.numberOfLeadingZeros(version ^ bestVersion) >> 3;
+        // ... unless the best one never got that far, or this one would have been given up before that
+        if (from > reached || from > 0 && marks[from].hope < best) return;
+        got = from;
+        double score = play(pos.x, pos.y, pos.z, last.x, last.y, last.z, at, 0, longest, best, from == 0 ? null : marks[from]);
         if (score <= best) return;
         double tx = ax, ty = ay, tz = az, g = nearest, gain = gained, vx = mx, vy = my, vz = mz;
         // after this move: can it still be stopped?
@@ -339,10 +383,18 @@ public final class Pilot {
         boolean ok = v <= SLOW;
         played = 0;
         for (int i = 0; i < STOP.length && !ok; i++) {
-            ok = play(x, y, z, vx, vy, vz, along(at, x, y, z, v), Math.max(2, STOP[i] * v * v), Math.min(LONGEST, (int) (v / turn * 1.5) + 2), Double.NEGATIVE_INFINITY) > Double.NEGATIVE_INFINITY;
+            ok = play(x, y, z, vx, vy, vz, along(at, x, y, z, v), Math.max(2, STOP[i] * v * v), Math.min(LONGEST, (int) (v / turn * 1.5) + 2), Double.NEGATIVE_INFINITY, null) > Double.NEGATIVE_INFINITY;
         }
         if (!ok) return;
         best = score;
+        bestVersion = version;
+        // (up to from they are the same)
+        for (int i = from + 1; i <= got; i++) {
+            Mark m = marks[i];
+            marks[i] = tryMarks[i];
+            tryMarks[i] = m;
+        }
+        reached = got;
         bestGain = gain;
         gap = g;
         aim = new Vec3d(tx, ty, tz);
@@ -363,6 +415,25 @@ public final class Pilot {
     private int played;
     private double mx, my, mz, ax, ay, az, nearest, near, gained;
 
+    /** How things stood at the start of a piece of the plan. */
+    private static final class Mark {
+        double x, y, z, vx, vy, vz, v, room, here, off, way, near, nearest, gained;
+        /** The least that was still hoped for on the way there: with a best above that it would have been given up. */
+        double hope;
+        int i;
+    }
+
+    /** For each piece but the first: the best version, up to the piece reached, and the one under test, up to the piece got. */
+    private final Mark[] marks = new Mark[PIECES], tryMarks = new Mark[PIECES];
+    private int reached, got;
+
+    {
+        for (int i = 0; i < PIECES; i++) {
+            marks[i] = new Mark();
+            tryMarks[i] = new Mark();
+        }
+    }
+
     /**
      * Fly on from here: the score of it (how far it gets, less what coming near to blocks costs), minus infinity when it hits
      * something at once or can't get better than atLeast.
@@ -370,17 +441,50 @@ public final class Pilot {
      * @param stopAim 0: as the version under test says; else stop, aiming so far along the route: hitting something while still
      *                fast rules it out then
      * @param ticks   stop playing after so many
+     * @param mark    not from the start, but from this piece of the best version on (its first move is this one's too); else null
      */
-    private double play(double x, double y, double z, double vx, double vy, double vz, int at, double stopAim, int ticks, double atLeast) {
+    private double play(double x, double y, double z, double vx, double vy, double vz, int at, double stopAim, int ticks, double atLeast, Mark mark) {
         boolean stopping = stopAim > 0;
-        int i = at;
-        near = gained = 0;
-        nearest = Rooms.FAR;
+        int i, k;
         played = 0;
-        double v = Math.sqrt(vx * vx + vy * vy + vz * vz), room = rooms.around(x, y, z);
-        double here = project(i, x, y, z), end = rs[n - 1], way = 0;
+        double v, room, here, way, hope, end = rs[n - 1];
+        if (mark == null) {
+            i = at;
+            k = 0;
+            near = gained = way = 0;
+            nearest = Rooms.FAR;
+            hope = Double.POSITIVE_INFINITY;
+            v = Math.sqrt(vx * vx + vy * vy + vz * vz);
+            room = rooms.around(x, y, z);
+            here = project(i, x, y, z);
+        }
+        else {
+            i = mark.i;
+            k = got * PIECE - flown;
+            x = mark.x;
+            y = mark.y;
+            z = mark.z;
+            vx = mark.vx;
+            vy = mark.vy;
+            vz = mark.vz;
+            v = mark.v;
+            room = mark.room;
+            here = mark.here;
+            off = mark.off;
+            way = mark.way;
+            near = mark.near;
+            nearest = mark.nearest;
+            gained = mark.gained;
+            hope = mark.hope;
+            ax = aim.x;
+            ay = aim.y;
+            az = aim.z;
+            mx = move.x;
+            my = move.y;
+            mz = move.z;
+        }
         boolean hit = false;
-        for (int k = 0; k < ticks; k++) {
+        for (; k < ticks; k++) {
             double want, l;
             if (stopping) {
                 want = SLOW;
@@ -388,6 +492,25 @@ public final class Pilot {
             }
             else {
                 int piece = Math.min(PIECES - 1, (k + flown) / PIECE);
+                if (piece > got) {
+                    Mark m = tryMarks[got = piece];
+                    m.i = i;
+                    m.x = x;
+                    m.y = y;
+                    m.z = z;
+                    m.vx = vx;
+                    m.vy = vy;
+                    m.vz = vz;
+                    m.v = v;
+                    m.room = room;
+                    m.here = here;
+                    m.off = off;
+                    m.way = way;
+                    m.near = near;
+                    m.nearest = nearest;
+                    m.gained = gained;
+                    m.hope = hope;
+                }
                 want = Math.min(top, SPEED[trySpeed[piece]]);
                 l = LOOK[tryLook[piece]];
                 if (l == 0) l = want <= SLOW && v <= SLOW + 0.1 ? 1 : Math.max(2, v * v * lookAhead);
@@ -453,7 +576,8 @@ public final class Pilot {
 
             v = Math.sqrt(vx * vx + vy * vy + vz * vz);
             // (nothing to look for when there is nothing in reach)
-            if (room < Math.abs(vx) + Math.abs(vy) + Math.abs(vz) + 0.5 && hits(x, y, z, vx, vy, vz, room)) {
+            boolean inReach = room < Math.abs(vx) + Math.abs(vy) + Math.abs(vz) + 0.5;
+            if (inReach && hits(x, y, z, vx, vy, vz, room)) {
                 if (k == 0 || stopping && v > SLOW + 0.1) return Double.NEGATIVE_INFINITY;
                 // it would have to be stopped in time: as far as it gets, less the way that takes. The sooner it is there the better
                 if (v > SLOW + 0.1) way -= v * v / (2 * turn);
@@ -465,7 +589,7 @@ public final class Pilot {
             y += vy;
             z += vz;
             if (stopping && !there(x, z)) return Double.NEGATIVE_INFINITY;
-            room = rooms.around(x, y, z);
+            room = inReach ? legRoom : rooms.around(x, y, z); // (hits() has just looked there)
             if (room < nearest) nearest = room;
             double need = minDistance + (wallDistance - minDistance) * Math.min(1, v / fullSpeed);
             double weight = 1 - (1 - LATER) * k / ticks;
@@ -479,7 +603,9 @@ public final class Pilot {
                 way += (ticks - 1 - k) * v * LATER; // got to where the route ends for now: the sooner the better
                 break;
             }
-            if (way - nearCost * near + (ticks - k) * top < atLeast) return Double.NEGATIVE_INFINITY;
+            double most = way - nearCost * near + (ticks - k) * top;
+            if (most < atLeast) return Double.NEGATIVE_INFINITY;
+            if (most < hope) hope = most;
         }
         return way - nearCost * near;
     }

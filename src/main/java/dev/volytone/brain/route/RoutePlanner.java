@@ -268,6 +268,12 @@ public final class RoutePlanner {
     public void close() {
         worker.shutdownNow();
         farWorker.shutdownNow();
+        Far m = farNow;
+        if (m != null && (lastMap == null || !m.terrain.equals(lastTerrain) || m.map.cells >= lastMap.cells / 2)) {
+            lastTerrain = null; // (never this map under the other one's name)
+            lastMap = m.map.terrainOnly();
+            lastTerrain = m.terrain;
+        }
     }
 
     // ---------------------------------------------------------------- the rough map, on a thread of its own
@@ -278,39 +284,44 @@ public final class RoutePlanner {
         t.setPriority(Thread.MIN_PRIORITY);
         return FpsLog.watch(t);
     });
-    /** The newest rough map, the goal and the place it was made for, and whether one is being made. */
-    private volatile FarMap farMap;
-    private volatile Goal farGoal;
-    /** The terrain the newest one was made from. */
-    private volatile TerrainProvider farTerrain;
-    private double farFromX, farFromZ;
+    /** A rough map, the goal and the place it was made for, and the terrain it was made from ({@link TerrainProvider#source}). */
+    private record Far(FarMap map, Goal goal, double fromX, double fromZ, String terrain) {
+    }
+
+    /**
+     * The last flight's: after a pause, or for the next goal from here, most of the new one is in it (it took 10 to 20 s). Not a
+     * much smaller one's after it: that is only the way back to where it was paused.
+     */
+    private static volatile FarMap lastMap;
+    private static volatile String lastTerrain;
+
+    /** The newest one (in one piece: the planner's thread must not take a map for another goal's), and whether one is being made. */
+    private volatile Far farNow;
     private volatile boolean farBusy;
     private volatile String farState = "";
 
     /** A rough map for this goal that still reaches well ahead, or one being made. */
     private void far(Vec3d pos, Goal goal, TerrainProvider terrain, Rules rules) {
         if (farBusy || rules.farLength <= 0 || terrain == null || goal == null) return;
-        FarMap m = farMap;
-        if (m != null && goal.samePlace(farGoal)) {
-            double hx = goal.x - farFromX, hz = goal.z - farFromZ, len = Math.hypot(hx, hz);
-            double done = len < 1 ? 0 : ((pos.x - farFromX) * hx + (pos.z - farFromZ) * hz) / len;
+        Far m = farNow;
+        if (m != null && goal.samePlace(m.goal)) {
+            double hx = goal.x - m.fromX, hz = goal.z - m.fromZ, len = Math.hypot(hx, hz);
+            double done = len < 1 ? 0 : ((pos.x - m.fromX) * hx + (pos.z - m.fromZ) * hz) / len;
             // (the goal is in it, or half of it is still ahead)
             if (len <= rules.farLength || done < rules.farLength / 2) return;
         }
         FarMap.Density d = terrain.density();
-        if (d == null) return;
+        if (d == null) return; // (none, or not built yet: asked again next tick)
         farBusy = true;
         double fx = pos.x, fz = pos.z;
-        FarMap old = terrain == farTerrain ? m : null;
+        String source = terrain.source();
+        FarMap last = m != null && source.equals(m.terrain) ? m.map : null, before = source.equals(lastTerrain) ? lastMap : null;
         try {
             farWorker.execute(() -> {
                 try {
-                    FarMap made = new FarMap(fx, fz, goal.x, goal.z, rules.farLength, rules.farHalf).build(d, old);
-                    farFromX = fx;
-                    farFromZ = fz;
-                    farGoal = goal;
-                    farTerrain = terrain;
-                    farMap = made;
+                    FarMap made = new FarMap(fx, fz, goal.x, goal.z, rules.farLength, rules.farHalf);
+                    made.build(d, last == null || before != null && made.shares(before) > made.shares(last) ? before : last);
+                    farNow = new Far(made, goal, fx, fz, source);
                     farState = String.format(", rough map %.0f x %.0f blocks in %.1f s", Math.min(rules.farLength, Math.hypot(goal.x - fx, goal.z - fz)), 2 * rules.farHalf, (made.sampleNanos + made.solveNanos) / 1e9);
                     LOG.info("[VG] rough map of the terrain ahead: {} points for {} cells ({} kept from the last one) in {} s, costs in {} s", made.samples, made.cells, made.kept, String.format("%.1f", made.sampleNanos / 1e9), String.format("%.1f", made.solveNanos / 1e9));
                     if (FarMap.ADAPT_CHECK) LOG.info("[VG] rough map, one point a cell: {}", made.checkReport());
@@ -405,8 +416,8 @@ public final class RoutePlanner {
             }
             map.costs(rules.costs());
             map.avoid(avoid);
-            FarMap fm = farMap;
-            map.far(fm != null && goal.samePlace(farGoal) && rules.farLength > 0 ? fm : null);
+            Far fm = farNow;
+            map.far(fm != null && goal.samePlace(fm.goal) && rules.farLength > 0 ? fm.map : null);
             if (terrain != predictedBy) map.dropPredicted();
             predictedBy = terrain;
             double hx = goal.x - pos.x, hz = goal.z - pos.z, len = Math.hypot(hx, hz);

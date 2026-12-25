@@ -7,6 +7,7 @@ import net.minecraft.world.gen.carver.CarverConfig;
 import net.minecraft.world.gen.carver.CaveCarverConfig;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.BooleanSupplier;
 import dev.volytone.brain.terrain.PredictedChunk;
 import net.minecraft.block.BlockState;
 import net.minecraft.block.Blocks;
@@ -148,6 +149,7 @@ public final class VanillaNetherGenerator {
     public synchronized void generate(int chunkX, int chunkZ, PredictedChunk out) {
         long t0 = System.nanoTime();
         Stages s = stages();
+        if (closed) throw new IllegalStateException("closed"); // (while the stages were being built)
         ProtoChunk chunk = s.region.finalChunk(chunkX, chunkZ);
         if (chunk == null) {
             out.markUncertain();
@@ -189,15 +191,27 @@ public final class VanillaNetherGenerator {
 
     /**
      * The game's density at one block, before the cells are filled in, the carvers and everything after: above 0 rock,
-     * below it open (lava under y 32). For a rough map of far terrain: a few microseconds a point. Any thread.
+     * below it open (lava under y 32). For a rough map of far terrain: a few microseconds a point. Any thread. NaN until the
+     * stages are built: the game thread asks, and waiting for them (generate() has the lock) froze it for seconds.
      */
     public double density(int x, int y, int z) {
-        return stages().terrain.noiseConfig().getNoiseRouter().finalDensity().sample(new net.minecraft.world.gen.densityfunction.DensityFunction.UnblendedNoisePos(x, y, z));
+        Stages s = stages;
+        if (s == null) return Double.NaN;
+        return s.terrain.noiseConfig().getNoiseRouter().finalDensity().sample(new net.minecraft.world.gen.densityfunction.DensityFunction.UnblendedNoisePos(x, y, z));
     }
 
     /** On a second thread: make the terrain for these chunks (ChunkPos.toLong, the soonest first) ahead of {@link #generate}. */
-    public void prepare(long[] next) {
-        stages().region.prepare(next);
+    public void prepare(long[] next, BooleanSupplier stop) {
+        stages().region.prepare(next, stop);
+    }
+
+    private volatile boolean closed;
+
+    /** Nobody needs it any more: {@link #generate} gives up at the next chunk of terrain it has to make. Any thread. */
+    public void close() {
+        closed = true;
+        Stages s = stages;
+        if (s != null) s.region.closed = true;
     }
 
     /** Which way the flight goes (chunks are decorated in that order, see {@link FeatureRegion#heading}). */
@@ -228,6 +242,8 @@ public final class VanillaNetherGenerator {
         final WorldgenData data;
         final NetherStructures structures;
         final FeatureRegion region;
+        private final net.minecraft.world.chunk.PalettesFactory palettes;
+        private final ChunkSection blank; // empty, but knows rock, lava and air already: growing for them is a copy each time
 
         private final net.minecraft.util.math.random.RandomSplitter bedrockFloor, bedrockRoof;
 
@@ -271,6 +287,9 @@ public final class VanillaNetherGenerator {
             // The built-in worldgen data: the connected client does not receive noise settings or
             // density functions from the server, so they come from the game's own built-in registries.
             this.data = new WorldgenData(clientRegistries);
+            this.palettes = net.minecraft.world.chunk.PalettesFactory.fromRegistryManager(clientRegistries);
+            this.blank = new ChunkSection(palettes);
+            for (Block b : new Block[] {Blocks.NETHERRACK, Blocks.LAVA, Blocks.AIR}) blank.setBlockState(0, 0, 0, b.getDefaultState(), false);
             RegistryWrapper.WrapperLookup lookup = data.lookup;
             RegistryEntry<ChunkGeneratorSettings> settingsEntry =
                 lookup.getOrThrow(RegistryKeys.CHUNK_GENERATOR_SETTINGS).getOrThrow(ChunkGeneratorSettings.NETHER);
@@ -334,8 +353,12 @@ public final class VanillaNetherGenerator {
 
         ProtoChunk newChunk(int cx, int cz) {
             // 1.21.11: ProtoChunk takes a PalettesFactory built from the world's registries.
-            return new ProtoChunk(new ChunkPos(cx, cz), UpgradeData.NO_UPGRADE_DATA, heightLimit(),
-                net.minecraft.world.chunk.PalettesFactory.fromRegistryManager(clientRegistries), null);
+            HeightLimitView height = heightLimit();
+            ChunkSection[] sections = new ChunkSection[height.countVerticalSections()];
+            // (the biomes of a section are never written here: one container for all)
+            for (int i = 0; i < sections.length; i++) sections[i] = new ChunkSection(blank.getBlockStateContainer().copy(), blank.getBiomeContainer());
+            return new ProtoChunk(new ChunkPos(cx, cz), UpgradeData.NO_UPGRADE_DATA, sections, new net.minecraft.world.tick.SimpleTickScheduler<>(),
+                new net.minecraft.world.tick.SimpleTickScheduler<>(), height, palettes, null);
         }
 
         /** Vanilla's ChunkGenerator.carve for one chunk, with the carver list of every Nether biome (nether_cave). */
@@ -451,9 +474,12 @@ public final class VanillaNetherGenerator {
                 net.minecraft.world.Heightmap.populateHeightmaps(chunk, java.util.EnumSet.of(net.minecraft.world.Heightmap.Type.WORLD_SURFACE_WG,
                     net.minecraft.world.Heightmap.Type.OCEAN_FLOOR_WG));
                 ChunkGeneratorSettings st = terrain.settings();
-                terrain.noiseConfig().getSurfaceBuilder().buildSurface(terrain.noiseConfig(), surfaceBiomes.get(), biomeRegistry(), st.usesLegacyRandom(),
-                    new net.minecraft.world.gen.HeightContext(carverHost, WHOLE), chunk, sampler,
-                    fast ? FastNetherSurface.wrap(st.surfaceRule(), st.defaultBlock()) : st.surfaceRule());
+                net.minecraft.world.gen.HeightContext height = new net.minecraft.world.gen.HeightContext(carverHost, WHOLE);
+                if (fast && FastNetherSurface.isVanillaNether(st.surfaceRule())) {
+                    FastNetherSurface.build(terrain.noiseConfig(), surfaceBiomes.get(), biomeRegistry(), height, chunk, sampler, st.surfaceRule(), st.defaultBlock());
+                }
+                else terrain.noiseConfig().getSurfaceBuilder().buildSurface(terrain.noiseConfig(), surfaceBiomes.get(), biomeRegistry(), st.usesLegacyRandom(),
+                    height, chunk, sampler, st.surfaceRule());
                 return true;
             }
             catch (RuntimeException e) {

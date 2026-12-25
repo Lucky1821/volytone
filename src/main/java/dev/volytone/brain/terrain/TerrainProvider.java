@@ -18,7 +18,6 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -118,7 +117,12 @@ public final class TerrainProvider {
     private final Set<Long> placeholders = new java.util.HashSet<>();
     private int selfTestTotal;
 
-    /** The generator's density, for the rough map of far terrain (see FarMap); null when it has none. */
+    /** What the terrain is made from: two with the same one predict the same. */
+    public String source() {
+        return generator.name() + " " + seed;
+    }
+
+    /** The generator's density, for the rough map of far terrain (see FarMap); null when it has none, or isn't built yet. Never waits. */
     public dev.volytone.brain.route.FarMap.Density density() {
         if (disabledReason() != null) return null;
         try {
@@ -306,9 +310,10 @@ public final class TerrainProvider {
 
     void close() {
         epoch.incrementAndGet();
-        worker.shutdownNow();
-        helper.shutdownNow();
-        coarseWorker.shutdownNow();
+        preparing.incrementAndGet();
+        stop(worker);
+        stop(helper);
+        stop(coarseWorker);
         cache.clear();
         coarseCache.clear();
         fullOnly.clear();
@@ -320,6 +325,15 @@ public final class TerrainProvider {
         }
         catch (Throwable ignored) {
         }
+    }
+
+    /**
+     * No more work for these threads: what waits is dropped, what runs comes to its end. Never by an interrupt: a chunk may be
+     * reading a structure from the game's jar, and an interrupted read closes that jar for the whole game (textures too).
+     */
+    private static void stop(ThreadPoolExecutor threads) {
+        threads.getQueue().clear();
+        threads.shutdown();
     }
 
     // ---------------------------------------------------------------- what the pathfinder asks
@@ -349,6 +363,13 @@ public final class TerrainProvider {
     }
 
     /** The predicted chunk, or null (game thread or any thread: the cache is lock-free). Used to mirror predictions into the native pathfinder. */
+    /** The same, for {@link #kindAt} done by hand: it counts as used. */
+    public PredictedChunk chunkInUse(int cx, int cz) {
+        PredictedChunk c = predictedChunk(cx, cz);
+        if (c != null) c.lastUsed = tick;
+        return c;
+    }
+
     public PredictedChunk predictedChunk(int cx, int cz) {
         if (disabledReason != null) return null;
         return cache.get(ChunkPos.toLong(cx, cz));
@@ -394,18 +415,21 @@ public final class TerrainProvider {
         if (len < 1) return;
         headingX = dx / len;
         headingZ = dz / len;
+        goalAhead = len / 16;
         headingTick = tick;
     }
+
+    private double goalAhead = Double.MAX_VALUE; // chunks
 
     /** The flight is over: nothing more to predict. */
     public void clearHeading() {
         headingTick = -1000;
-        if (preparing != null) preparing.cancel(true); // (it stops after the chunk it is at)
-        preparing = null;
+        want(new long[0], new long[0]); // (the old route's: the next flight would start with them)
+        preparing.incrementAndGet(); // (the second thread stops after the chunk it is at; not by an interrupt, see stop)
     }
 
-    /** What the second thread was last given. */
-    private Future<?> preparing;
+    /** Goes up when what the second thread was given last is no use any more. */
+    private final AtomicInteger preparing = new AtomicInteger();
 
     // ---------------------------------------------------------------- tick (game thread)
 
@@ -544,10 +568,13 @@ public final class TerrainProvider {
             scanX = bx;
             scanZ = bz;
         }
+        // past the goal only as far as a search may go: the band ran on behind it, nearly all of it for the last 2000 blocks (what
+        // a long route wants to go through further back it asks for, see above)
+        int end = corridor.until(goalAhead + m.searchRadius.get() / 16 + 1);
         for (int scanned = 0; scanned < SCAN_PER_TICK; scanned++) {
-            if (cursor >= corridor.size()) { // all of it is known
+            if (cursor >= end) { // all of it is known
                 reach = length;
-                if (endless && length < Math.min(room, LONGEST) && cache.size() < cache.capacityChunks() * 0.8) length += 5;
+                if (end == corridor.size() && endless && length < Math.min(room, LONGEST) && cache.size() < cache.capacityChunks() * 0.8) length += 5;
                 return;
             }
             int cx = bx + corridor.dx(cursor), cz = bz + corridor.dz(cursor);
@@ -555,7 +582,7 @@ public final class TerrainProvider {
             if (missing(world, key, cx, cz)) {
                 if (queued() >= QUEUE_MAX) { // resume here
                     reach = corridor.ahead(cursor);
-                    prepare(world, bx, bz);
+                    prepare(world, bx, bz, end);
                     return;
                 }
                 submit(key);
@@ -565,20 +592,21 @@ public final class TerrainProvider {
     }
 
     /** Let the second thread get on with what the worker will need next: the chunks it has been given, and those after them. */
-    private void prepare(World world, int bx, int bz) {
+    private void prepare(World world, int bx, int bz, int end) {
         if (helper.getActiveCount() > 0 || !helper.getQueue().isEmpty()) return;
         long[] next = new long[QUEUE_MAX + NEXT];
         int n = 0;
-        for (int i = Math.max(0, cursor - 4 * QUEUE_MAX); i < corridor.size() && n < next.length && i < cursor + SCAN_PER_TICK; i++) {
+        for (int i = Math.max(0, cursor - 4 * QUEUE_MAX); i < end && n < next.length && i < cursor + SCAN_PER_TICK; i++) {
             int cx = bx + corridor.dx(i), cz = bz + corridor.dz(i);
             long key = ChunkPos.toLong(cx, cz);
             if (i < cursor ? inflight.contains(key) : !cache.contains(key) && !skipped.contains(key) && !realChunk(world, cx, cz)) next[n++] = key;
         }
         long[] keys = java.util.Arrays.copyOf(next, n);
+        int now = preparing.get();
         try {
-            preparing = helper.submit(() -> {
+            helper.execute(() -> {
                 try {
-                    generator.prepare(keys);
+                    generator.prepare(keys, () -> now != preparing.get());
                 }
                 catch (Throwable t) {
                     lastError = t.toString();

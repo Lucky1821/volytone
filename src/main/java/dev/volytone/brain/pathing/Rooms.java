@@ -31,6 +31,9 @@ final class Rooms {
 
     private static final class Brick {
         int x, y, z, until;
+        /** Worked out from these blocks (a hash of them), if it is. */
+        boolean known;
+        long blocks;
         /** From the middle of each block to the nearest shut one; half a block inside a shut one. By y, z, x. */
         final byte[] dist = new byte[512];
         /** Blocks that can't be flown through. */
@@ -55,7 +58,10 @@ final class Rooms {
         this.space = space;
         now++;
         recent = null;
-        if (lavaExtra != this.lavaExtra) clear();
+        if (lavaExtra != this.lavaExtra) {
+            clear();
+            for (Brick k : bricks) if (k != null) k.known = false;
+        }
         this.lavaExtra = lavaExtra;
     }
 
@@ -78,6 +84,19 @@ final class Rooms {
         recent = null;
     }
 
+    /** A whole chunk has changed. */
+    void forgetChunk(int cx, int cz) {
+        for (int bx = (cx << 4) - PAD >> 3; bx <= (cx << 4) + 15 + PAD >> 3; bx++) {
+            for (int bz = (cz << 4) - PAD >> 3; bz <= (cz << 4) + 15 + PAD >> 3; bz++) {
+                for (int by = 0; by < 16; by++) {
+                    Brick k = bricks[slot(bx, by, bz)];
+                    if (k != null && k.x == bx && k.z == bz) k.until = Integer.MIN_VALUE;
+                }
+            }
+        }
+        recent = null;
+    }
+
     private static int slot(int bx, int by, int bz) {
         return (bx & 31) << 9 | (bz & 31) << 4 | by & 15;
     }
@@ -89,7 +108,8 @@ final class Rooms {
         int slot = slot(bx, by, bz);
         k = bricks[slot];
         if (k == null) bricks[slot] = k = new Brick();
-        else if (k.x == bx && k.y == by && k.z == bz && k.until >= now) return recent = k;
+        else if (k.x != bx || k.y != by || k.z != bz) k.known = false;
+        else if (k.until >= now) return recent = k;
         k.x = bx;
         k.y = by;
         k.z = bz;
@@ -101,15 +121,10 @@ final class Rooms {
         made++;
         int x0 = (k.x << 3) - PAD, y0 = (k.y << 3) - PAD, z0 = (k.z << 3) - PAD;
         boolean anySolid = false, anyLava = false;
+        long blocks = 1;
         for (int x = 0; x < FULL; x++) {
             for (int z = 0; z < FULL; z++) {
-                int s = 0, l = 0;
-                for (int y = 0; y < FULL; y++) {
-                    int what = space.at(x0 + x, y0 + y, z0 + z);
-                    if (what == Pilot.Space.OPEN) continue;
-                    if (what == Pilot.Space.LAVA) l |= 1 << y;
-                    else s |= 1 << y;
-                }
+                int bits = space.column(x0 + x, y0, z0 + z), s = bits & 0xFFFF, l = bits >>> 16;
                 solid[x * FULL + z] = s;
                 lava[x * FULL + z] = l;
                 // lava flows down until something stops it: keep away from there, though nothing is in the way yet
@@ -117,6 +132,8 @@ final class Rooms {
                 for (int y = FULL - 1; f != 0 && y >= 0; y--) if ((f >> y + 1 & 1) != 0 && (s >> y & 1) == 0) f |= 1 << y;
                 f &= (1 << FULL) - 1;
                 falls[x * FULL + z] = f;
+                blocks = (blocks ^ s ^ (long) f << 16 ^ (long) l << 32) * 0x9E3779B97F4A7C15L;
+                blocks ^= blocks >>> 29;
                 anySolid |= s != 0;
                 anyLava |= f != 0;
             }
@@ -125,6 +142,10 @@ final class Rooms {
         for (int x = x0 >> 4; x <= x0 + FULL - 1 >> 4; x++) for (int z = z0 >> 4; z <= z0 + FULL - 1 >> 4; z++) loaded &= space.loaded(x, z);
         // (not all of them made in one tick are due again in one tick)
         k.until = now + (loaded ? keep + (k.x * 7 + k.y * 11 + k.z * 13 & 31) : keepUnloaded);
+        // looked at again, and nothing is different (nearly always, also when a chunk comes that was predicted): that was all
+        if (k.known && k.blocks == blocks) return;
+        k.known = true;
+        k.blocks = blocks;
         Arrays.fill(k.dist, (byte) Math.round((FAR + 0.3) / UNIT));
         Arrays.fill(k.shut, 0);
         if (anySolid) measure(k, solid, solid, 0);
@@ -177,8 +198,11 @@ final class Rooms {
         }
     }
 
-    private int dist(int x, int y, int z) {
-        return brick(x, y, z).dist[(y & 7) << 6 | (z & 7) << 3 | x & 7];
+    /** Between the distances at x and x + 1: mostly in the same brick, so that it is looked up once. */
+    private double between(int x, int y, int z, double fx) {
+        byte[] d = brick(x, y, z).dist;
+        int at = (y & 7) << 6 | (z & 7) << 3 | x & 7, p = d[at], q = (x & 7) < 7 ? d[at + 1] : brick(x + 1, y, z).dist[at - 7];
+        return p + (q - p) * fx;
     }
 
     boolean shut(int x, int y, int z) {
@@ -200,17 +224,10 @@ final class Rooms {
             a11 = d[at + 72] + (d[at + 73] - d[at + 72]) * fx;
         }
         else {
-            int p = dist(ix, iy, iz), q = dist(ix + 1, iy, iz);
-            a00 = p + (q - p) * fx;
-            p = dist(ix, iy, iz + 1);
-            q = dist(ix + 1, iy, iz + 1);
-            a01 = p + (q - p) * fx;
-            p = dist(ix, iy + 1, iz);
-            q = dist(ix + 1, iy + 1, iz);
-            a10 = p + (q - p) * fx;
-            p = dist(ix, iy + 1, iz + 1);
-            q = dist(ix + 1, iy + 1, iz + 1);
-            a11 = p + (q - p) * fx;
+            a00 = between(ix, iy, iz, fx);
+            a01 = between(ix, iy, iz + 1, fx);
+            a10 = between(ix, iy + 1, iz, fx);
+            a11 = between(ix, iy + 1, iz + 1, fx);
         }
         double lo = a00 + (a01 - a00) * fz, hi = a10 + (a11 - a10) * fz;
         return (lo + (hi - lo) * fy) * UNIT - 0.3;

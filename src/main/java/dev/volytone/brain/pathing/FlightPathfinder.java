@@ -1,8 +1,10 @@
 package dev.volytone.brain.pathing;
 
 import dev.volytone.brain.route.RouteField;
+import dev.volytone.brain.terrain.PredictedChunk;
 import dev.volytone.brain.terrain.TerrainProvider;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongHeapPriorityQueue;
 import it.unimi.dsi.fastutil.longs.LongSet;
 import net.minecraft.block.Block;
 import net.minecraft.block.BlockState;
@@ -12,6 +14,7 @@ import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.world.BlockView;
 import net.minecraft.world.World;
+import net.minecraft.world.chunk.ChunkSection;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -154,7 +157,13 @@ public class FlightPathfinder {
     private static final class Sec {
         final int sx, sy, sz;
         final short[] info = new short[4096]; // the I_* bit fields below; 0 = nothing known yet
+        // the cell states once more, a bit a block and a column at a time: looked at, not FREE, solid(). Most of the time went on
+        // looking round for walls block by block
+        final char[] seen = new char[256], shut = new char[256], hard = new char[256];
         Node[] nodes;
+        // where its blocks come from, looked up every CHECK nodes: chunks and predictions arrive during a search
+        int source, checked = -1;
+        ChunkSection blocks; // SRC_LOADED: null = nothing there
 
         Sec(int sx, int sy, int sz) {
             this.sx = sx;
@@ -169,6 +178,8 @@ public class FlightPathfinder {
     private static final int I_FALL_SHIFT = 5, I_FALL = 31 << 5;        // bits 5-9: lava fall value, see lavaFall()
     private static final int I_NODE_SHIFT = 10, I_NODE = 7 << 10;       // bits 10-12: nodeState(), UNSET until looked at
     private static final int I_CLOSED = 1 << 13;                        // bit 13: the node here is closed (same as Node.closed)
+
+    private static final int SRC_SLOW = 0, SRC_LOADED = 1, SRC_AHEAD = 2, CHECK = 256;
 
     private final Long2ObjectOpenHashMap<Sec> secs = new Long2ObjectOpenHashMap<>();
     /** Last sections used, indexed by the low bit of each section coordinate: any 2x2x2 block of sections fits without clashing. */
@@ -186,7 +197,7 @@ public class FlightPathfinder {
     private long busyNanos;
     private Status status = Status.RUNNING;
     private List<BlockPos> result = List.of();
-    private boolean endsAtFrontier;
+    private boolean endsAtFrontier, exhausted;
 
     private static final class Node {
         final int x, y, z;
@@ -293,6 +304,16 @@ public class FlightPathfinder {
         return endsAtFrontier;
     }
 
+    /** Every place that can be reached was looked at, and that was all: closed in, unless it found the goal. */
+    public boolean exhausted() {
+        return exhausted;
+    }
+
+    /** Was it allowed to dig? */
+    public boolean digs() {
+        return mineCost > 0;
+    }
+
     public int expanded() {
         return expanded;
     }
@@ -321,6 +342,10 @@ public class FlightPathfinder {
 
     private Status run(long end) {
         int i = 0;
+        if (!looked) {
+            looked = true;
+            lookRoundGoal();
+        }
 
         while (openSize > 0) {
             if ((++i & 31) == 0 && System.nanoTime() > end) return status;
@@ -343,6 +368,7 @@ public class FlightPathfinder {
 
             expand(n);
         }
+        exhausted = openSize == 0 && expanded < maxNodes;
 
         // ran out of nodes (or there's nowhere to go): take whatever got closest
         if (best != startNode) return finish(best, Status.PARTIAL, false);
@@ -396,6 +422,9 @@ public class FlightPathfinder {
             closed |= (v >> 3) << i;
         }
 
+        // an empty cube round n: in there every block costs its length
+        int level = CUBES && !lavaOk && n.costed && n.cost1 == STEP[1] ? emptyCube(n) : 0, qx = x >> level, qy = y >> level, qz = z >> level;
+
         // same order as three nested dx / dy / dz loops
         next:
         for (int i = 0; i < 27; i++) {
@@ -414,7 +443,10 @@ public class FlightPathfinder {
 
             int nx = x + NDX[i], ny = y + NDY[i], nz = z + NDZ[i];
             Node m = node(nx, ny, nz);
-            if (!m.costed) cost(m, s);
+            if (!m.costed) {
+                if (level != 0 && nx >> level == qx && ny >> level == qy && nz >> level == qz) onlyLength(m);
+                else cost(m, s);
+            }
             double g = n.g + (axes == 1 ? m.cost1 : axes == 2 ? m.cost2 : m.cost3);
             if (m.parent != null || m == startNode) {
                 if (g >= m.g) continue;
@@ -425,10 +457,79 @@ public class FlightPathfinder {
             m.g = g;
             m.parent = n;
             m.frontier = s == UNLOADED;
-            m.f = g + hWeight * m.h;
+            m.f = g + hWeight * m.h + landing(nx, ny, nz);
             openAdd(m, m.f);
         }
-        if (CUBES) jump(n);
+        if (level != 0) jump(n, level);
+    }
+
+    // ---- the last blocks to the goal ----
+    //
+    // Near the ground every block costs a lot: the last ten down to a landing spot cost more than a hundred before them. The
+    // straight line knows nothing of that, so without a long route the search first went through all the open air round about
+    // that costs less than landing does: 300000 nodes, 2 to 4 s of hovering, before most landings on the Nether's roof. So what
+    // the way costs at least on top of its length is worked out first, backwards from the goal, for the blocks round it.
+
+    /** How far round the goal: out of a house, and clear of the ground (FLOOR_CLEARANCE). And how many blocks to look at at most. */
+    private static final int ROUND = 24, SIDE = 2 * ROUND + 1, MOST_LOOKS = 20_000;
+    /**
+     * The least the straight line weighs then: with 1.4 the way was only good because the search went through everything first.
+     * (No less than what makes up for the landing: so it never goes through more than it did without knowing about that.)
+     */
+    private static final double HEURISTIC_WEIGHT_LANDING = 1.1;
+    private boolean looked;
+    /** For each block round the goal what the way from there costs at least on top of its length, null: not known. */
+    private double[] landing;
+    /** The same for every place further away. */
+    private double landingFar;
+
+    private double landing(int x, int y, int z) {
+        if (landing == null) return 0;
+        int dx = x - goal.getX() + ROUND, dy = y - goal.getY() + ROUND, dz = z - goal.getZ() + ROUND;
+        return dx < 0 || dy < 0 || dz < 0 || dx >= SIDE || dy >= SIDE || dz >= SIDE ? landingFar : landing[(dx * SIDE + dy) * SIDE + dz];
+    }
+
+    /** Work {@link #landing} out: from the goal outwards, cheapest first, until that leads out of the blocks round it. */
+    private void lookRoundGoal() {
+        if (goal == null || guide != null) return; // (the long route knows better)
+        if (nodeState(goal.getX(), goal.getY(), goal.getZ()) == BLOCKED) return;
+        double[] extra = new double[SIDE * SIDE * SIDE];
+        java.util.Arrays.fill(extra, Double.POSITIVE_INFINITY);
+        // cost (as a float: its bits sort like it does), then the furthest out first, then the index
+        LongHeapPriorityQueue open = new LongHeapPriorityQueue();
+        int middle = (ROUND * SIDE + ROUND) * SIDE + ROUND, looks = 0;
+        extra[middle] = 0;
+        open.enqueue((long) ROUND << 20 | middle);
+        while (!open.isEmpty()) {
+            long k = open.dequeueLong();
+            int i = (int) k & 0xFFFFF, dx = i / (SIDE * SIDE) - ROUND, dy = i / SIDE % SIDE - ROUND, dz = i % SIDE - ROUND;
+            if (Float.intBitsToFloat((int) (k >> 32)) > (float) extra[i]) continue;
+            if ((k >> 20 & 0xFFF) == 0 || ++looks > MOST_LOOKS) {
+                // from everywhere not looked at yet it costs this much or more
+                landingFar = extra[i];
+                for (int j = 0; j < extra.length; j++) extra[j] = Math.min(extra[j], landingFar);
+                landing = extra;
+                hWeight = Math.max(HEURISTIC_WEIGHT_LANDING, HEURISTIC_WEIGHT - landingFar / Math.max(1, startNode.h));
+                return;
+            }
+            // the moves that lead here, by the same rules as in expand()
+            int x = goal.getX() + dx, y = goal.getY() + dy, z = goal.getZ() + dz;
+            byte s = nodeState(x, y, z);
+            Node n = node(x, y, z);
+            if (!n.costed) cost(n, s);
+            double v = extra[i] + n.cost1 - STEP[1];
+            for (int c = 0; c < 27; c++) cube[c] = nodeState(x + NDX[c], y + NDY[c], z + NDZ[c]);
+            next:
+            for (int c = 0; c < 27; c++) {
+                int j = i + (NDX[c] * SIDE + NDY[c]) * SIDE + NDZ[c];
+                if (c == 13 || cube[c] == BLOCKED || v >= extra[j] || (s == MINE || cube[c] == MINE) && AXES[c] != 1) continue;
+                for (int ci : CORNERS[c]) if (solid(cube[ci])) continue next;
+                extra[j] = v;
+                int in = ROUND - Math.max(Math.abs(dx + NDX[c]), Math.max(Math.abs(dy + NDY[c]), Math.abs(dz + NDZ[c])));
+                open.enqueue((long) Float.floatToIntBits((float) v) << 32 | (long) in << 20 | j);
+            }
+        }
+        // (no way out at all: nothing to go by, just the straight line)
     }
 
     // ---- empty cubes (like Baritone's nether-pathfinder, which searches an octree of them) ----
@@ -452,14 +553,24 @@ public class FlightPathfinder {
     private static final byte PLAIN = 1, NOT_PLAIN = 2;
     private final it.unimi.dsi.fastutil.longs.Long2ByteOpenHashMap cubes = new it.unimi.dsi.fastutil.longs.Long2ByteOpenHashMap();
 
-    private void jump(Node n) {
-        // a cheap test first: n itself must cost nothing but its length (it has been costed when it was reached)
-        if (lavaOk || !n.costed || n.cost1 != STEP[1]) return;
+    /** The largest cube of plain blocks that n is in: 2 (4 blocks) to 4 (16), 0 = none. */
+    private int emptyCube(Node n) {
         int level = 0;
         for (int l = 2; l <= 4 && plain(l, n.x >> l, n.y >> l, n.z >> l); l++) level = l;
         // (mobs are this search's own: a smaller cube further from them, or none)
         while (level >= 2 && mobNear(n.x >> level << level, n.y >> level << level, n.z >> level << level, 1 << level)) level--;
-        if (level < 2) return;
+        return level < 2 ? 0 : level;
+    }
+
+    /** Inside a plain cube: nothing but the length. */
+    private static void onlyLength(Node m) {
+        m.cost1 = STEP[1];
+        m.cost2 = STEP[2];
+        m.cost3 = STEP[3];
+        m.costed = true;
+    }
+
+    private void jump(Node n, int level) {
         int size = 1 << level, x0 = n.x >> level << level, y0 = n.y >> level << level, z0 = n.z >> level << level;
         for (int i = 0; i < 27; i++) {
             if (i == 13) continue;
@@ -484,12 +595,7 @@ public class FlightPathfinder {
                 }
                 if (!ok || Math.abs(sum - k * STEP[AXES[i]]) > 1e-9) jumpErrors++;
             }
-            if (!m.costed) { // inside a plain cube: nothing but the length
-                m.cost1 = STEP[1];
-                m.cost2 = STEP[2];
-                m.cost3 = STEP[3];
-                m.costed = true;
-            }
+            if (!m.costed) onlyLength(m);
             double g = n.g + k * STEP[AXES[i]];
             if (m.parent != null || m == startNode) {
                 if (g >= m.g) continue;
@@ -498,7 +604,7 @@ public class FlightPathfinder {
             m.g = g;
             m.parent = n;
             m.frontier = false;
-            m.f = g + hWeight * m.h;
+            m.f = g + hWeight * m.h + landing(m.x, m.y, m.z);
             openAdd(m, m.f);
             jumps++;
         }
@@ -586,13 +692,29 @@ public class FlightPathfinder {
         int ya = y0 - below, yb = y0 + size - 1 + 5;
         if (ya < minY || yb > maxY) return false;
         // the middle first: where a wall is, it is most likely near the nodes themselves
-        for (int y = y0; y <= y0 + size; y++) for (int x = x0; x < x0 + size; x++) for (int z = z0; z < z0 + size; z++) if (cell(x, y, z) != FREE) return false;
-        for (int x = x0 - 3; x <= x0 + size + 2; x++) {
-            for (int z = z0 - 3; z <= z0 + size + 2; z++) {
-                for (int y = ya; y <= yb; y++) if (cell(x, y, z) != FREE) return false;
-            }
+        for (int x = x0; x < x0 + size; x++) for (int z = z0; z < z0 + size; z++) if (!freeColumn(x, z, y0, y0 + size)) return false;
+        for (int x = x0 - 3; x <= x0 + size + 2; x++) for (int z = z0 - 3; z <= z0 + size + 2; z++) if (!freeColumn(x, z, ya, yb)) return false;
+        return true;
+    }
+
+    /** Are all blocks from ya up to yb FREE? (Within minY and maxY.) */
+    private boolean freeColumn(int x, int z, int ya, int yb) {
+        int c = (x & 15) << 4 | z & 15;
+        for (int sy = ya >> 4; sy <= yb >> 4; sy++) {
+            Sec sec = sec(x >> 4, sy, z >> 4);
+            int lo = Math.max(ya, sy << 4) & 15, hi = Math.min(yb, (sy << 4) + 15) & 15, need = 0xFFFF >>> 15 - (hi - lo) << lo;
+            for (int left; (sec.shut[c] & need) == 0 && (left = need & ~sec.seen[c]) != 0; ) cell(x, (sy << 4) + Integer.numberOfTrailingZeros(left), z);
+            if ((sec.shut[c] & need) != 0) return false;
         }
         return true;
+    }
+
+    /** Is one of these blocks of a section's column solid? need: a bit for each, all within minY and maxY. */
+    private boolean solidIn(int x, int z, int sy, int need) {
+        Sec sec = sec(x >> 4, sy, z >> 4);
+        int c = (x & 15) << 4 | z & 15;
+        for (int left; (sec.hard[c] & need) == 0 && (left = need & ~sec.seen[c]) != 0; ) cell(x, (sy << 4) + Integer.numberOfTrailingZeros(left), z);
+        return (sec.hard[c] & need) != 0;
     }
 
     // The open list: a binary heap of (f, node) pairs kept in two plain arrays. It does exactly what a
@@ -780,7 +902,22 @@ public class FlightPathfinder {
     private double heightPenalty(int x, int y, int z) {
         int clearance = FLOOR_CLEARANCE;
         int below = clearance;
-        for (int d = 1; d <= clearance; d++) {
+        if (y - clearance >= minY) {
+            int c = (x & 15) << 4 | z & 15;
+            for (int top = y - 1, end = y - clearance; top >= end; top = (top >> 4 << 4) - 1) { // the column down, a section at a time
+                int sy = top >> 4, lo = Math.max(end, sy << 4) & 15, need = 0xFFFF >>> 15 - ((top & 15) - lo) << lo;
+                Sec sec = sec(x >> 4, sy, z >> 4);
+                int hard = sec.hard[c] & need, left = need & ~sec.seen[c];
+                if (hard != 0) left &= -Integer.highestOneBit(hard); // (only what is above that one)
+                while (left != 0 && !solid(cell(x, (sy << 4) + 31 - Integer.numberOfLeadingZeros(left), z))) left &= ~sec.seen[c];
+                hard = sec.hard[c] & need;
+                if (hard != 0) {
+                    below = y - 1 - ((sy << 4) + 31 - Integer.numberOfLeadingZeros(hard));
+                    break;
+                }
+            }
+        }
+        else for (int d = 1; d <= clearance; d++) {
             byte s = cell(x, y - d, z);
             if (s == BLOCKED || s == MINE) {
                 below = d - 1;
@@ -833,12 +970,20 @@ public class FlightPathfinder {
         return CL_PASS;
     }
 
-    /** Is this block lava (false while its chunk isn't loaded)? Read from the world once per block. */
+    /**
+     * Is this block lava? Read from the world once per block. In a chunk that isn't loaded what the prediction says counts: it was
+     * "no" there once, and most of a route is planned in such chunks and kept, so it brushed past lava falls.
+     */
     private boolean isLava(int x, int y, int z) {
-        short[] a = sec(x >> 4, y >> 4, z >> 4).info;
+        Sec sec = sec(x >> 4, y >> 4, z >> 4);
+        short[] a = sec.info;
         int i = idx(x, y, z);
         int b = a[i], cls = (b & I_CLASS) >> I_CLASS_SHIFT;
         if (cls == 0) {
+            if (source(sec) == SRC_AHEAD) {
+                cell(x, y, z); // (notes it for the whole column)
+                return (a[i] & I_CLASS) >> I_CLASS_SHIFT == CL_LAVA;
+            }
             if (!world.getChunkManager().isChunkLoaded(x >> 4, z >> 4)) return false;
             qpos.set(x, y, z);
             cls = lavaClass(world.getBlockState(qpos), qpos);
@@ -972,6 +1117,21 @@ public class FlightPathfinder {
      * every cell gets the same penalty, so it changes nothing there.
      */
     private double nearWall(int x, int y, int z) {
+        if (y - 3 >= minY && y + 4 <= maxY) {
+            for (int r = 2; r <= 3; r++) {
+                // three blocks of nine columns: r below the feet, level with them (not our own), r above the head
+                int down = y - r >> 4, up = y + 1 + r >> 4, low = 1 << (y - r & 15), mid = 1 << (y & 15), high = 1 << (y + 1 + r & 15);
+                for (int dx = -r; dx <= r; dx += r) {
+                    for (int dz = -r; dz <= r; dz += r) {
+                        int m = dx == 0 && dz == 0 ? 0 : mid;
+                        if (down == up ? solidIn(x + dx, z + dz, down, low | m | high)
+                            : y >> 4 == down ? solidIn(x + dx, z + dz, down, low | m) || solidIn(x + dx, z + dz, up, high)
+                            : solidIn(x + dx, z + dz, down, low) || solidIn(x + dx, z + dz, up, m | high)) return r == 2 ? 1.5 : 0.5;
+                    }
+                }
+            }
+            return 0;
+        }
         for (int r = 2; r <= 3; r++) {
             for (int i = 0; i < 27; i++) { // same order as nested dx / dy / dz loops
                 if (i == 13) continue;
@@ -985,16 +1145,66 @@ public class FlightPathfinder {
 
     private byte cell(int x, int y, int z) {
         if (y < minY || y > maxY) return BLOCKED;
-        short[] a = sec(x >> 4, y >> 4, z >> 4).info;
+        Sec sec = sec(x >> 4, y >> 4, z >> 4);
         int i = idx(x, y, z);
-        int s = a[i] & I_CELL;
+        int s = sec.info[i] & I_CELL;
         if (s != UNSET) return (byte) s;
-        return readCell(a, i, x, y, z);
+        return readCell(sec, i, x, y, z);
+    }
+
+    private static void note(Sec sec, int i, byte s) {
+        sec.info[i] |= s; // (lavaFall() may have written to the same short)
+        int c = i >> 4, bit = 1 << (i & 15);
+        sec.seen[c] |= bit;
+        if (s != FREE) sec.shut[c] |= bit;
+        if (solid(s)) sec.hard[c] |= bit;
+    }
+
+    /** Where the blocks of a section come from now. */
+    private int source(Sec sec) {
+        if (sec.checked == expanded / CHECK) return sec.source;
+        sec.checked = expanded / CHECK;
+        int x = sec.sx << 4, z = sec.sz << 4;
+        sec.blocks = null;
+        // (the border is a rectangle: with both corners inside, all of it is)
+        if (!world.getWorldBorder().contains(x + 0.5, z + 0.5) || !world.getWorldBorder().contains(x + 15.5, z + 15.5)) return sec.source = SRC_SLOW;
+        if (!world.getChunkManager().isChunkLoaded(sec.sx, sec.sz) || placeholder(sec.sx, sec.sz)) return sec.source = SRC_AHEAD;
+        if (lavaOk || mineCost > 0) return sec.source = SRC_SLOW;
+        ChunkSection[] all = world.getChunk(sec.sx, sec.sz).getSectionArray();
+        int k = sec.sy - (world.getBottomY() >> 4);
+        if (k >= 0 && k < all.length && !all[k].isEmpty()) sec.blocks = all[k];
+        return sec.source = SRC_LOADED;
     }
 
     /** A cell that hasn't been looked at yet: work out its state from the world and remember it. */
-    private byte readCell(short[] a, int i, int x, int y, int z) {
+    private byte readCell(Sec sec, int i, int x, int y, int z) {
+        short[] a = sec.info;
         byte s;
+        int source = source(sec);
+        if (source == SRC_AHEAD) {
+            PredictedChunk c = terrain == null || y < 1 || y > 126 ? null : terrain.chunkInUse(x >> 4, z >> 4);
+            if (c != null) {
+                // the whole column of the section: it is all known, and the next blocks asked for are above or below
+                for (int k = i & ~15, yy = y & ~15, end = Math.min(yy + 15, 126); yy <= end; yy++, k++) {
+                    if (yy == 0 || (a[k] & I_CELL) != UNSET) continue;
+                    predictedReads++;
+                    boolean lava = c.isLava(x & 15, yy, z & 15), solid = !lava && c.isSolid(x & 15, yy, z & 15);
+                    a[k] |= (lava ? CL_LAVA : solid ? CL_STOP : CL_PASS) << I_CLASS_SHIFT;
+                    note(sec, k, solid || lava && !lavaOk ? BLOCKED : FREE);
+                }
+                return (byte) (a[i] & I_CELL);
+            }
+        }
+        else if (source == SRC_LOADED) {
+            BlockState st = sec.blocks == null ? Blocks.AIR.getDefaultState() : sec.blocks.getBlockState(x & 15, y & 15, z & 15);
+            boolean air = st.isAir();
+            if (!air) mpos.set(x, y, z);
+            // the block is in hand: note what it is for the lava lookups too (they'd otherwise read it again)
+            if ((a[i] & I_CLASS) == 0) a[i] |= (air ? CL_PASS : lavaClass(st, mpos)) << I_CLASS_SHIFT;
+            s = !air && blocks(world, mpos, st) || lavaFall(x, y, z) ? BLOCKED : FREE; // lava falls come down here
+            note(sec, i, s);
+            return s;
+        }
         if (!world.getWorldBorder().contains(x + 0.5, z + 0.5)) s = BLOCKED;
         else if (!world.getChunkManager().isChunkLoaded(x >> 4, z >> 4) || placeholder(x >> 4, z >> 4)) {
             TerrainProvider.Kind k = terrain == null ? TerrainProvider.Kind.UNKNOWN : terrain.kindAt(x, y, z);
@@ -1016,7 +1226,7 @@ public class FlightPathfinder {
             else if (!blocks(world, mpos, st)) s = !lavaOk && lavaFall(x, y, z) ? BLOCKED : FREE; // lava falls come down here
             else s = mineCost > 0 && !noMine.contains(BlockPos.asLong(x, y, z)) && minable(world, mpos.toImmutable(), st) ? MINE : BLOCKED;
         }
-        a[i] |= s; // (lavaFall() may have written to the same short)
+        note(sec, i, s);
         return s;
     }
 

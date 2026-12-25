@@ -21,6 +21,14 @@ public interface Brain {
 
     void render(Render3DEvent event);
 
+    /** A chunk has just come from the server. */
+    default void chunk(int chunkX, int chunkZ) {
+    }
+
+    /** A block has changed. */
+    default void block(int x, int y, int z) {
+    }
+
     /** Should VolytraFly treat this key as physically held? */
     boolean holdingKey(KeyBinding key);
 

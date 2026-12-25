@@ -12,6 +12,8 @@ import meteordevelopment.meteorclient.events.game.GameLeftEvent;
 import meteordevelopment.meteorclient.events.game.ReceiveMessageEvent;
 import meteordevelopment.meteorclient.events.packets.PacketEvent;
 import meteordevelopment.meteorclient.events.render.Render3DEvent;
+import meteordevelopment.meteorclient.events.world.BlockUpdateEvent;
+import meteordevelopment.meteorclient.events.world.ChunkDataEvent;
 import meteordevelopment.meteorclient.events.world.TickEvent;
 import meteordevelopment.meteorclient.mixininterface.IVec3d;
 import meteordevelopment.meteorclient.renderer.ShapeMode;
@@ -415,13 +417,20 @@ public class Volytone {
         .build()
     );
 
+    public final Setting<Boolean> digWhenStuck = sgPathing.add(new BoolSetting.Builder()
+        .name("dig-when-stuck")
+        .description("Walled in with no way out: dig out, even with mine-through-walls off. Not through obsidian or bedrock.")
+        .defaultValue(true)
+        .build()
+    );
+
     public final Setting<Integer> mineCost = sgPathing.add(new IntSetting.Builder()
         .name("mine-cost")
         .description("While digging is allowed: how many blocks of detour digging one block is worth (higher = only dig when going around is really long).")
         .defaultValue(40)
         .range(1, 1000)
         .sliderRange(5, 200)
-        .visible(mineThrough::get)
+        .visible(() -> mineThrough.get() || digWhenStuck.get())
         .build()
     );
 
@@ -576,12 +585,6 @@ public class Volytone {
     /** We turned VolytraFly on (turn it off again after landing). */
     public boolean weEnabledVf;
 
-    /** The brain logs out to stay alive (health, elytra gone): a pause then, but never resumed on its own. */
-    public boolean safetyLogout;
-
-    /** Stopping for a pause: the goal waypoint stays. */
-    private boolean keepWaypoint;
-
     private Brain brain;
     private int brainErrors;
     private long brainErrorMsgAt;
@@ -702,30 +705,21 @@ public class Volytone {
         }
     }
 
-    /** Start (or redirect) a goto. y == null: land at x z. A paused goto is forgotten. */
+    /** Start (or redirect) a goto. y == null: land at x z. A paused goto is forgotten, unless this one is refused. */
     public void go(int x, Integer y, int z) {
-        dev.volytone.Pause.clear();
-        goTo(x, y, z, x, y, z);
+        if (goTo(x, y, z, x, y, z)) dev.volytone.Pause.forget();
     }
 
-    /** Fly to x y z, with the goal waypoint at wx wy wz (on the way back to a pause spot: the real goal). */
-    public void goTo(int x, Integer y, int z, int wx, Integer wy, int wz) {
+    /** Fly to x y z, with the goal waypoint at wx wy wz (on the way back to a pause spot: the real goal). False when it was refused. */
+    public boolean goTo(int x, Integer y, int z, int wx, Integer wy, int wz) {
         safe("go", () -> brain().go(x, y, z));
         // (not when the goto was refused, e.g. outside the world border: it is still flying to the old goal then)
         boolean taken = isActive() && targetX.get() == x && targetZ.get() == z;
-        if (goalWaypoint.get() && taken) dev.volytone.follow.GoalWaypoint.show(wx, wy, wz);
-    }
-
-    /** Stop the goto but keep the goal waypoint (for a pause). */
-    public void stopKeepingWaypoint() {
-        if (!active) return;
-        keepWaypoint = true;
-        try {
-            toggle();
+        if (taken) {
+            if (goalWaypoint.get()) dev.volytone.follow.GoalWaypoint.show(wx, wy, wz);
+            else dev.volytone.follow.GoalWaypoint.clear();
         }
-        finally {
-            keepWaypoint = false;
-        }
+        return taken;
     }
 
     public String statusLine() {
@@ -755,7 +749,8 @@ public class Volytone {
     private void onDeactivate() {
         safe("deactivate", () -> brain().deactivate());
         dev.volytone.Pause.stopped();
-        if (!keepWaypoint) dev.volytone.follow.GoalWaypoint.clear();
+        // (a paused goto keeps its waypoint: it was just paused, or a new goto was refused)
+        if (dev.volytone.Pause.paused() == null) dev.volytone.follow.GoalWaypoint.clear();
         KeyBinding fwd = mc.options.forwardKey; // never leave forward stuck down
         fwd.setPressed(Input.isPressed(fwd));
     }
@@ -788,16 +783,24 @@ public class Volytone {
     }
 
     @EventHandler
+    private void onChunk(ChunkDataEvent event) {
+        if (event.chunk() != null) safe("chunk", () -> brain().chunk(event.chunk().getPos().x, event.chunk().getPos().z));
+    }
+
+    @EventHandler
+    private void onBlock(BlockUpdateEvent event) {
+        safe("block", () -> brain().block(event.pos.getX(), event.pos.getY(), event.pos.getZ()));
+    }
+
+    @EventHandler
     private void onRender(Render3DEvent event) {
         safe("render", () -> brain().render(event));
     }
 
     @EventHandler
     private void onGameLeft(GameLeftEvent event) {
-        boolean safety = safetyLogout;
-        safetyLogout = false;
         if (!isActive()) return;
-        if (pauseOnLogout.get() && dev.volytone.Pause.pause(this, !safety)) {
+        if (pauseOnLogout.get() && dev.volytone.Pause.pause(this, true)) {
             LOG.info("[VG] left the server - goto paused");
             return;
         }
@@ -813,6 +816,6 @@ public class Volytone {
         java.util.regex.Matcher r = RESTART.matcher(event.getMessage().getString().trim());
         if (!r.matches()) return;
         if (r.group(1) != null && Integer.parseInt(r.group(1)) > 15) return;
-        if (dev.volytone.Pause.pause(this, true)) info(resumeOnLogin.get() ? "The server is restarting - paused, it carries on by itself afterwards." : "The server is restarting - paused: .vgoto resume to carry on afterwards.");
+        if (dev.volytone.Pause.pause(this, true)) dev.volytone.Pause.sayNextTick(resumeOnLogin.get() ? "The server is restarting - paused, it carries on by itself afterwards." : "The server is restarting - paused: .vgoto resume to carry on afterwards.");
     }
 }

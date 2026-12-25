@@ -5,6 +5,7 @@ import net.minecraft.util.math.BlockPos;
 import java.util.ArrayDeque;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.function.Predicate;
 
 /**
  * The way on foot to a block to take off from. 6b6t opens an elytra only after a jump off a block: not for someone standing in
@@ -35,13 +36,18 @@ public final class SafeGround {
      * none within {@code range} blocks. One block up and three down at a time, never into lava.
      */
     public static BlockPos next(BlockPos feet, int range, Cells c) {
+        return next(feet, range, c, p -> !c.fire(p.getX(), p.getY(), p.getZ()) && !c.fire(p.getX(), p.getY() + 1, p.getZ()));
+    }
+
+    /** The same, to the nearest place to stand that is good. */
+    public static BlockPos next(BlockPos feet, int range, Cells c, Predicate<BlockPos> good) {
         Map<BlockPos, BlockPos> from = new HashMap<>();
         ArrayDeque<BlockPos> open = new ArrayDeque<>();
         from.put(feet, feet);
         open.add(feet);
         while (!open.isEmpty()) {
             BlockPos p = open.poll();
-            if (good(p, c)) {
+            if (stands(p.getX(), p.getY(), p.getZ(), c) && good.test(p)) {
                 while (!from.get(p).equals(feet)) p = from.get(p);
                 return p;
             }
@@ -53,11 +59,6 @@ public final class SafeGround {
             }
         }
         return null;
-    }
-
-    private static boolean good(BlockPos p, Cells c) {
-        int x = p.getX(), y = p.getY(), z = p.getZ();
-        return stands(x, y, z, c) && !c.fire(x, y, z) && !c.fire(x, y + 1, z);
     }
 
     private static boolean stands(int x, int y, int z, Cells c) {

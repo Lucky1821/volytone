@@ -4,6 +4,8 @@ import dev.volytone.brain.terrain.NetherTerrainGenerator;
 import dev.volytone.brain.terrain.PredictedChunk;
 import net.minecraft.registry.DynamicRegistryManager;
 
+import java.util.function.BooleanSupplier;
+
 /**
  * The generator the terrain provider is plugged into: Minecraft 1.21.11's own Nether generation (see
  * {@link VanillaNetherGenerator}) behind the {@link NetherTerrainGenerator} interface. Replaces the 1.12.2 port.
@@ -37,8 +39,13 @@ public final class JavaNetherGenerator implements NetherTerrainGenerator {
     }
 
     @Override
-    public void prepare(long[] next) {
-        vanilla.prepare(next);
+    public void prepare(long[] next, BooleanSupplier stop) {
+        vanilla.prepare(next, stop);
+    }
+
+    @Override
+    public void close() {
+        vanilla.close();
     }
 
     @Override

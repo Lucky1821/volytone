@@ -165,6 +165,7 @@ final class NetherStructures {
         for (Start s : near) { // getBoundingBox() already includes the 12 blocks around
             if (s.start != null && s.start.getBoundingBox().intersectsXZ(x0, z0, x0 + 15, z0 + 15)) l.add(s.start);
         }
+        if (l.isEmpty()) return DensityFunctionTypes.Beardifier.INSTANCE; // (nothing)
         return StructureWeightSampler.createStructureWeightSampler(new StructureAccessor(null, null, null) {
             @Override
             public List<StructureStart> getStructureStarts(ChunkPos pos, Predicate<Structure> predicate) {

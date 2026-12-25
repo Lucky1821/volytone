@@ -22,7 +22,9 @@ public final class GoalWaypoint {
             MinecraftClient mc = MinecraftClient.getInstance();
             int yy = y != null ? y : mc.player != null ? mc.player.getBlockY() : 64;
             Object set = XaeroBridge.showGoal(NAME, x, yy, z);
-            if (set != null) shownIn = set;
+            if (set == null) return;
+            if (shownIn != null && shownIn != set) XaeroBridge.removeGoal(shownIn, NAME); // (another waypoint set was chosen since)
+            shownIn = set;
         }
         catch (Throwable t) {
             warn(t);
