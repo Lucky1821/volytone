@@ -3898,6 +3898,7 @@ public class BrainImpl implements Brain {
 
     private BlockPos pmTarget;
     private int pmStart;
+    private boolean pmStopped; // the STOP for it is sent
     private final it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap pendingBreak = new it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap(); // STOP sent, waiting for the server
 
     /**
@@ -3944,13 +3945,17 @@ public class BrainImpl implements Brain {
             }
             pmTarget = target;
             pmStart = mc.player.age;
+            pmStopped = false;
             lookDo(target, () -> {
                 mc.getNetworkHandler().sendPacket(new net.minecraft.network.packet.c2s.play.PlayerActionC2SPacket(
                     net.minecraft.network.packet.c2s.play.PlayerActionC2SPacket.Action.START_DESTROY_BLOCK, target, net.minecraft.util.math.Direction.UP));
                 mc.player.swingHand(Hand.MAIN_HAND);
             });
         }
-        else if (!instant && mc.player.age - pmStart == need) {
+        else if (!instant && !pmStopped && mc.player.age - pmStart >= need) {
+            // (not only on that very tick: one missed, e.g. to eat, and the block was started over a second later)
+            pmStopped = true;
+            pmStart = mc.player.age - need; // (as long to wait for the server as when it is on time)
             lookDo(target, () -> {
                 mc.getNetworkHandler().sendPacket(new net.minecraft.network.packet.c2s.play.PlayerActionC2SPacket(
                     net.minecraft.network.packet.c2s.play.PlayerActionC2SPacket.Action.STOP_DESTROY_BLOCK, target, net.minecraft.util.math.Direction.UP));
